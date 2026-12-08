@@ -7,14 +7,15 @@ description: "CMake, the cross-platform, open-source build system."
 third_party {
   license_type: NOTICE
   last_upgrade_date {
-    year: 2025
-    month: 10
-    day: 1
+    year: 2026
+    month: 12
+    day: 8
   }
   homepage: "https://cmake.org/"
   identifier {
     type: "Git"
     value: "https://gitlab.kitware.com/cmake/cmake"
-    version: "v4.1.2"
+    version: "aa4fae824a02a175c4a11653d7a851a948f0c004"
+    closest_version: "v4.4.5"
   }
 }

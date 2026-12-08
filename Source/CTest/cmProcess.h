@@ -16,6 +16,8 @@
 
 #include <cm3p/uv.h>
 
+#include <sys/types.h>
+
 #include "cmDuration.h"
 #include "cmProcessOutput.h"
 #include "cmUVHandlePtr.h"
@@ -32,9 +34,11 @@ class cmProcess
 public:
   explicit cmProcess(std::unique_ptr<cmCTestRunTest> runner);
   ~cmProcess();
-  void SetCommand(std::string const& command);
-  void SetCommandArguments(std::vector<std::string> const& arg);
-  void SetWorkingDirectory(std::string const& dir);
+  void SetCommand(std::string command);
+  void SetCommandArguments(std::vector<std::string> arg);
+  void SetEnvironment(std::vector<std::string> env);
+  void SetWorkingDirectory(std::string dir);
+  void SetStopTimeout(cmDuration t) { this->StopTimeout = t; }
   void SetTimeout(cmDuration t) { this->Timeout = t; }
   void ChangeTimeout(cmDuration t);
   void ResetStartTime();
@@ -46,8 +50,13 @@ public:
     Normal,
     StopTime,
   };
-  void SetTimeoutReason(TimeoutReason r) { this->TimeoutReason_ = r; }
   TimeoutReason GetTimeoutReason() const { return this->TimeoutReason_; }
+  struct ComputedTimeout
+  {
+    TimeoutReason Reason;
+    cmDuration Duration;
+  };
+  cm::optional<ComputedTimeout> GetComputedTimeout() const;
 
   enum class State
   {
@@ -102,6 +111,7 @@ public:
   Termination GetTerminationStyle() const { return this->TerminationStyle; }
 
 private:
+  cm::optional<cmDuration> StopTimeout;
   cm::optional<cmDuration> Timeout;
   TimeoutReason TimeoutReason_ = TimeoutReason::Normal;
   std::chrono::steady_clock::time_point StartTime;
@@ -152,6 +162,8 @@ private:
   std::string WorkingDirectory;
   std::vector<std::string> Arguments;
   std::vector<char const*> ProcessArgs;
+  std::vector<std::string> Environment;
+  std::vector<char const*> Env;
   int Id;
   int64_t ExitValue;
   Termination TerminationStyle = Termination::Normal;

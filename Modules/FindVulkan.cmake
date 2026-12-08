@@ -8,8 +8,13 @@ FindVulkan
 .. versionadded:: 3.7
 
 Finds Vulkan, a low-overhead, cross-platform 3D graphics and computing API,
-along with related development tools typically provided by the Vulkan SDK.  This
-includes commonly used utilities such as shader compilers and SPIR-V tools
+along with related development tools typically provided by the Vulkan SDK:
+
+.. code-block:: cmake
+
+  find_package(Vulkan [<version>] [COMPONENTS <components>...] [...])
+
+Vulkan includes commonly used utilities such as shader compilers and SPIR-V tools
 (e.g., DXC, ``glslc``, ``glslang``, etc.) that support Vulkan-based development
 workflows.
 
@@ -74,8 +79,7 @@ include:
 ``volk``
   .. versionadded:: 3.25
 
-  Finds the Vulkan meta-loader ``volk`` library, a vector-optimized library of
-  kernels.
+  Finds the Vulkan meta-loader ``volk`` library.
 
 Imported Targets
 ^^^^^^^^^^^^^^^^
@@ -155,7 +159,7 @@ This module defines the following variables:
 
 ``Vulkan_FOUND``
   Boolean indicating whether (the requested version of) Vulkan and all required
-  components are found.
+  components were found.
 
 ``Vulkan_VERSION``
   .. versionadded:: 3.23
@@ -273,6 +277,51 @@ The following cache variables may also be set:
 
   The path to the DirectX shader compiler CLI tool.
 
+``Vulkan_Layer_API_DUMP_LIBRARY``
+  .. versionadded:: 4.4
+
+  Path to the `api_dump` Vulkan Layer library.
+
+``Vulkan_Layer_CRASH_DIAGNOSTIC_LIBRARY``
+  .. versionadded:: 4.4
+
+  Path to the `crash_diagnostic` Vulkan Layer library.
+
+``Vulkan_Layer_GFXRECONSTRUCT_LIBRARY``
+  .. versionadded:: 4.4
+
+  Path to the `gfxreconstruct` Vulkan Layer library.
+
+``Vulkan_Layer_KHRONOS_PROFILES_LIBRARY``
+  .. versionadded:: 4.4
+
+  Path to the `khronos_profiles` Vulkan Layer library.
+
+``Vulkan_Layer_KHRONOS_SHADER_OBJECT_LIBRARY``
+  .. versionadded:: 4.4
+
+  Path to the `khronos_shader_object` Vulkan Layer library.
+
+``Vulkan_Layer_KHRONOS_SYNCHRONIZATION2_LIBRARY``
+  .. versionadded:: 4.4
+
+  Path to the `khronos_synchronization2` Vulkan Layer library.
+
+``Vulkan_Layer_KHRONOS_VALIDATION_LIBRARY``
+  .. versionadded:: 4.4
+
+  Path to the `khronos_validation` Vulkan Layer library.
+
+``Vulkan_Layer_MONITOR_LIBRARY``
+  .. versionadded:: 4.4
+
+  Path to the `monitor` Vulkan Layer library.
+
+``Vulkan_Layer_SCREENSHOT_LIBRARY``
+  .. versionadded:: 4.4
+
+  Path to the `screenshot` Vulkan Layer library.
+
 Hints
 ^^^^^
 
@@ -326,62 +375,79 @@ endif()
 
 if(WIN32)
   set(_Vulkan_library_name vulkan-1)
-  set(_Vulkan_hint_include_search_paths
-    "$ENV{VULKAN_SDK}/include"
-  )
-  if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-    set(_Vulkan_hint_executable_search_paths
-      "$ENV{VULKAN_SDK}/bin"
-    )
-    set(_Vulkan_hint_library_search_paths
-      "$ENV{VULKAN_SDK}/lib"
-      "$ENV{VULKAN_SDK}/bin"
-    )
-  else()
-    set(_Vulkan_hint_executable_search_paths
-      "$ENV{VULKAN_SDK}/bin32"
-      "$ENV{VULKAN_SDK}/bin"
-    )
-    set(_Vulkan_hint_library_search_paths
-      "$ENV{VULKAN_SDK}/lib32"
-      "$ENV{VULKAN_SDK}/bin32"
-      "$ENV{VULKAN_SDK}/lib"
-      "$ENV{VULKAN_SDK}/bin"
-    )
-  endif()
 else()
   set(_Vulkan_library_name vulkan)
+endif()
+set(_Vulkan_hint_include_search_paths "")
+set(_Vulkan_hint_executable_search_paths "")
+set(_Vulkan_hint_library_search_paths "")
+
+if(DEFINED ENV{VULKAN_SDK} AND IS_DIRECTORY "$ENV{VULKAN_SDK}")
   set(_Vulkan_hint_include_search_paths
     "$ENV{VULKAN_SDK}/include"
   )
   set(_Vulkan_hint_executable_search_paths
     "$ENV{VULKAN_SDK}/bin"
   )
-  set(_Vulkan_hint_library_search_paths
-    "$ENV{VULKAN_SDK}/lib"
-  )
-endif()
-if(APPLE AND DEFINED ENV{VULKAN_SDK})
-  cmake_path(SET _MoltenVK_path NORMALIZE "$ENV{VULKAN_SDK}/../MoltenVK")
-  if(EXISTS "${_MoltenVK_path}")
-    list(APPEND _Vulkan_hint_include_search_paths
-      "${_MoltenVK_path}/include"
-    )
-    if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-      list(APPEND _Vulkan_hint_library_search_paths
-        "${_MoltenVK_path}/dylib/iOS"
-      )
-    elseif(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
-      list(APPEND _Vulkan_hint_library_search_paths
-        "${_MoltenVK_path}/dylib/tvOS"
-      )
-    else()
-      list(APPEND _Vulkan_hint_library_search_paths
-        "${_MoltenVK_path}/dylib/macOS"
-      )
+  if(WIN32)
+    # Detect the target architecture from one of:
+    # - the C++ compiler,
+    # - the C compiler,
+    # - the VS generator,
+    # - the command-line environment,
+    # - fallback to CMAKE_SYSTEM_PROCESSOR.
+    if(CMAKE_CXX_COMPILER_LOADED AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+      set(_Vulkan_arch_name "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
+    elseif(CMAKE_C_COMPILER_LOADED AND CMAKE_C_COMPILER_ARCHITECTURE_ID)
+      set(_Vulkan_arch_name "${CMAKE_C_COMPILER_ARCHITECTURE_ID}")
+    elseif(CMAKE_VS_PLATFORM_NAME)
+      set(_Vulkan_arch_name "${CMAKE_VS_PLATFORM_NAME}")
+    elseif(DEFINED ENV{VSCMD_ARG_TGT_ARCH})
+      set(_Vulkan_arch_name "$ENV{VSCMD_ARG_TGT_ARCH}")
+    elseif(CMAKE_SYSTEM_PROCESSOR)
+      set(_Vulkan_arch_name "${CMAKE_SYSTEM_PROCESSOR}")
     endif()
+    # The Vulkan SDK may provide arch-specific directories for cross-compiling.
+    if(_Vulkan_arch_name MATCHES "^(ARM64|arm64|aarch64)" AND IS_DIRECTORY "$ENV{VULKAN_SDK}/lib-arm64")
+      # On X64 hosts the Vulkan SDK provides `-arm64` dirs for cross-compiling to ARM64.
+      set(_Vulkan_arch_suffix "-arm64")
+    elseif(_Vulkan_arch_name MATCHES "^(X64|x64|x86_64)" AND IS_DIRECTORY "$ENV{VULKAN_SDK}/lib-x64")
+      # On ARM64 hosts the Vulkan SDK provides `-x64` dirs for cross-compiling to x64.
+      set(_Vulkan_arch_suffix "-x64")
+    else()
+      # Otherwise assume we are compiling for the host.
+      set(_Vulkan_arch_suffix "")
+    endif()
+    unset(_Vulkan_arch_name)
+  else()
+    set(_Vulkan_arch_suffix "")
   endif()
-  unset(_MoltenVK_path)
+  set(_Vulkan_hint_library_search_paths
+    "$ENV{VULKAN_SDK}/lib${_Vulkan_arch_suffix}"
+  )
+  unset(_Vulkan_arch_suffix)
+  if(APPLE)
+    cmake_path(SET _MoltenVK_path NORMALIZE "$ENV{VULKAN_SDK}/../MoltenVK")
+    if(IS_DIRECTORY "${_MoltenVK_path}")
+      list(APPEND _Vulkan_hint_include_search_paths
+        "${_MoltenVK_path}/include"
+      )
+      if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        list(APPEND _Vulkan_hint_library_search_paths
+          "${_MoltenVK_path}/dylib/iOS"
+        )
+      elseif(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+        list(APPEND _Vulkan_hint_library_search_paths
+          "${_MoltenVK_path}/dylib/tvOS"
+        )
+      else()
+        list(APPEND _Vulkan_hint_library_search_paths
+          "${_MoltenVK_path}/dylib/macOS"
+        )
+      endif()
+    endif()
+    unset(_MoltenVK_path)
+  endif()
 endif()
 
 find_path(Vulkan_INCLUDE_DIR
@@ -398,6 +464,31 @@ find_library(Vulkan_LIBRARY
   )
 mark_as_advanced(Vulkan_LIBRARY)
 
+# On iOS search for Validation Layers, which must be explicitly linked.
+if (IOS)
+  foreach(layer IN ITEMS
+      api_dump
+      crash_diagnostic
+      gfxreconstruct
+      khronos_profiles
+      khronos_shader_object
+      khronos_synchronization2
+      khronos_validation
+      monitor
+      screenshot
+    )
+    string(TOUPPER "${layer}" LAYER)
+    find_library(Vulkan_Layer_${LAYER}_LIBRARY
+      NAMES VkLayer_${layer}
+      HINTS
+      ${_Vulkan_hint_library_search_paths}
+      OPTIONAL
+    )
+    mark_as_advanced(Vulkan_Layer_${LAYER}_LIBRARY)
+  endforeach()
+endif()
+
+# Search for requested components.
 if(glslc IN_LIST Vulkan_FIND_COMPONENTS)
   find_program(Vulkan_GLSLC_EXECUTABLE
     NAMES glslc

@@ -2,6 +2,7 @@
    file LICENSE.rst or https://cmake.org/licensing for details.  */
 #include "cmELF.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -20,6 +21,11 @@
 #include "cmelf/elf32.h"
 #include "cmelf/elf64.h"
 #include "cmelf/elf_common.h"
+
+// Maximum reasonable values to prevent DoS/OOM from malformed files.
+static constexpr std::size_t kMaxSections = 65536;
+static constexpr std::size_t kMaxSectionSize = 1024 * 1024 * 256;
+static constexpr std::size_t kMaxDynamicEntries = 1024 * 1024;
 
 // Low-level byte swapping implementation.
 template <size_t s>
@@ -103,7 +109,7 @@ public:
   virtual ~cmELFInternal() = default;
 
   // Forward to the per-class implementation.
-  virtual unsigned int GetNumberOfSections() const = 0;
+  virtual std::size_t GetNumberOfSections() const = 0;
   virtual unsigned long GetDynamicEntryPosition(int j) = 0;
   virtual cmELF::DynamicEntryList GetDynamicEntries() = 0;
   virtual std::vector<char> EncodeDynamicEntries(
@@ -213,10 +219,17 @@ public:
                     ByteOrderType order);
 
   // Return the number of sections as specified by the ELF header.
-  unsigned int GetNumberOfSections() const override
+  std::size_t GetNumberOfSections() const override
   {
-    return static_cast<unsigned int>(this->ELFHeader.e_shnum +
-                                     this->SectionHeaders[0].sh_size);
+    std::size_t count = this->ELFHeader.e_shnum;
+    if (!this->SectionHeaders.empty()) {
+      count += static_cast<std::size_t>(this->SectionHeaders[0].sh_size);
+    }
+    // Prevent OOM from malformed files.
+    if (count > kMaxSections) {
+      return kMaxSections;
+    }
+    return count;
   }
 
   // Get the file position of a dynamic section entry.
@@ -371,12 +384,13 @@ private:
     return !this->Stream->fail();
   }
 
-  bool LoadSectionHeader(unsigned int i)
+  bool LoadSectionHeader(std::size_t i)
   {
     // Read the section header from the file.
     this->Stream->seekg(this->ELFHeader.e_shoff +
                         this->ELFHeader.e_shentsize * i);
     if (!this->Read(this->SectionHeaders[i])) {
+      this->SetErrorMessage("Failed to load section headers.");
       return false;
     }
 
@@ -448,13 +462,21 @@ cmELFInternalImpl<Types>::cmELFInternalImpl(cmELF* external,
   this->Machine = this->ELFHeader.e_machine;
 
   // Load the section headers.
-  this->SectionHeaders.resize(
-    this->ELFHeader.e_shnum == 0 ? 1 : this->ELFHeader.e_shnum);
-  this->LoadSectionHeader(0);
-  this->SectionHeaders.resize(this->GetNumberOfSections());
-  for (unsigned int i = 1; i < this->GetNumberOfSections(); ++i) {
+  std::size_t const minSections = 1;
+  std::size_t numSections = this->ELFHeader.e_shnum;
+  // Prevent OOM from malformed files.
+  if (numSections > kMaxSections) {
+    this->SetErrorMessage("ELF file has too many sections.");
+    return;
+  }
+  this->SectionHeaders.resize(std::max(numSections, minSections));
+  if (!this->LoadSectionHeader(0)) {
+    return;
+  }
+  numSections = this->GetNumberOfSections();
+  this->SectionHeaders.resize(std::max(numSections, minSections));
+  for (std::size_t i = 1; i < numSections; ++i) {
     if (!this->LoadSectionHeader(i)) {
-      this->SetErrorMessage("Failed to load section headers.");
       return;
     }
   }
@@ -479,12 +501,23 @@ bool cmELFInternalImpl<Types>::LoadDynamicSection()
     return false;
   }
 
+  // Prevent OOM from malformed files.
+  if (sec.sh_size > kMaxSectionSize) {
+    this->SetErrorMessage("DYNAMIC section is too large.");
+    return false;
+  }
+
   // Allocate the dynamic section entries.
-  int n = static_cast<int>(sec.sh_size / sec.sh_entsize);
+  std::size_t n = static_cast<int>(sec.sh_size / sec.sh_entsize);
+  // Prevent OOM from malformed files.
+  if (n > kMaxDynamicEntries) {
+    this->SetErrorMessage("DYNAMIC section has too many entries.");
+    return false;
+  }
   this->DynamicSectionEntries.resize(n);
 
   // Read each entry.
-  for (int j = 0; j < n; ++j) {
+  for (std::size_t j = 0; j < n; ++j) {
     // Seek to the beginning of the section entry.
     this->Stream->seekg(sec.sh_offset + sec.sh_entsize * j);
     ELF_Dyn& dyn = this->DynamicSectionEntries[j];
@@ -740,7 +773,7 @@ std::uint16_t cmELF::GetMachine() const
   return 0;
 }
 
-unsigned int cmELF::GetNumberOfSections() const
+std::size_t cmELF::GetNumberOfSections() const
 {
   if (this->Valid()) {
     return this->Internal->GetNumberOfSections();

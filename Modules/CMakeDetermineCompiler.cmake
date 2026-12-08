@@ -57,7 +57,7 @@ macro(_cmake_find_compiler lang)
       NO_DEFAULT_PATH
       DOC "${lang} compiler")
   endif()
-  if(CMAKE_HOST_WIN32 AND CMAKE_GENERATOR MATCHES "Ninja|MSYS Makefiles|MinGW Makefiles")
+  if(CMAKE_HOST_WIN32 AND CMAKE_GENERATOR MATCHES "Ninja|MSYS Makefiles|MinGW Makefiles|FASTBuild")
     # On Windows command-line builds, some generators imply a preferred compiler tool.
     # These generators do not, so use the compiler that occurs first in PATH.
     find_program(CMAKE_${lang}_COMPILER
@@ -112,7 +112,7 @@ macro(_cmake_find_compiler_path lang)
     # if compiler (and arguments) comes from cache then synchronize cache with updated CMAKE_<LANG>_COMPILER
     get_filename_component(_CMAKE_USER_${lang}_COMPILER_PATH "${CMAKE_${lang}_COMPILER}" PATH)
     if(NOT _CMAKE_USER_${lang}_COMPILER_PATH)
-      find_program(CMAKE_${lang}_COMPILER_WITH_PATH NAMES ${CMAKE_${lang}_COMPILER})
+      find_program(CMAKE_${lang}_COMPILER_WITH_PATH NO_CACHE NAMES ${CMAKE_${lang}_COMPILER})
       if(CMAKE_${lang}_COMPILER_WITH_PATH)
         set(CMAKE_${lang}_COMPILER ${CMAKE_${lang}_COMPILER_WITH_PATH})
         get_property(_CMAKE_${lang}_COMPILER_CACHED CACHE CMAKE_${lang}_COMPILER PROPERTY TYPE)
@@ -121,7 +121,6 @@ macro(_cmake_find_compiler_path lang)
         endif()
         unset(_CMAKE_${lang}_COMPILER_CACHED)
       endif()
-      unset(CMAKE_${lang}_COMPILER_WITH_PATH CACHE)
     elseif (EXISTS ${CMAKE_${lang}_COMPILER})
       get_property(_CMAKE_${lang}_COMPILER_CACHED CACHE CMAKE_${lang}_COMPILER PROPERTY TYPE)
       if(_CMAKE_${lang}_COMPILER_CACHED)
@@ -137,9 +136,13 @@ function(_cmake_find_compiler_sysroot lang)
     execute_process(COMMAND "${CMAKE_${lang}_COMPILER}" -print-sysroot
       OUTPUT_STRIP_TRAILING_WHITESPACE
       OUTPUT_VARIABLE _cmake_sysroot_run_out
-      ERROR_VARIABLE _cmake_sysroot_run_err)
+      ERROR_VARIABLE _cmake_sysroot_run_err
+      RESULT_VARIABLE _cmake_sysroot_run_res
+    )
 
-    if(_cmake_sysroot_run_out AND NOT _cmake_sysroot_run_err
+    if(_cmake_sysroot_run_res EQUAL 0
+        AND _cmake_sysroot_run_out
+        AND NOT _cmake_sysroot_run_err
         AND NOT _cmake_sysroot_run_out STREQUAL "/"
         AND IS_DIRECTORY "${_cmake_sysroot_run_out}/usr")
       file(TO_CMAKE_PATH "${_cmake_sysroot_run_out}/usr" _cmake_sysroot_run_out_usr)

@@ -2,9 +2,12 @@
    file LICENSE.rst or https://cmake.org/licensing for details.  */
 #include "cmExportBuildAndroidMKGenerator.h"
 
+#include <functional>
 #include <sstream>
+#include <utility>
 #include <vector>
 
+#include "cmDiagnosticContext.h"
 #include "cmGeneratorExpression.h"
 #include "cmGeneratorTarget.h"
 #include "cmStateTypes.h"
@@ -12,7 +15,11 @@
 #include "cmSystemTools.h"
 #include "cmTarget.h"
 
-cmExportBuildAndroidMKGenerator::cmExportBuildAndroidMKGenerator() = default;
+cmExportBuildAndroidMKGenerator::cmExportBuildAndroidMKGenerator(
+  cmDiagnosticContext context)
+  : cmExportBuildFileGenerator(std::move(context))
+{
+}
 
 bool cmExportBuildAndroidMKGenerator::GenerateMainFile(std::ostream& os)
 {

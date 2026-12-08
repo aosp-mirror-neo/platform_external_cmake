@@ -29,7 +29,7 @@ bool cmParseGTMCoverage::LoadCoverageData(std::string const& d)
   unsigned int i;
   numf = dir.GetNumberOfFiles();
   for (i = 0; i < numf; i++) {
-    std::string file = dir.GetFile(i);
+    std::string const& file = dir.GetFileName(i);
     if (file != "." && file != ".." && !cmSystemTools::FileIsDirectory(file)) {
       std::string path = cmStrCat(d, '/', file);
       if (cmSystemTools::GetFilenameLastExtension(path) == ".mcov") {
@@ -85,7 +85,7 @@ bool cmParseGTMCoverage::ReadMCovFile(char const* file)
     }
     // Find the full path to the file
     bool found = this->FindMumpsFile(routine, filepath);
-    if (!found && cmHasLiteralSuffix(routine, "%")) {
+    if (!found && cmHasSuffix(routine, '%')) {
       routine.erase(0, 1);
       found = this->FindMumpsFile(routine, filepath);
     }

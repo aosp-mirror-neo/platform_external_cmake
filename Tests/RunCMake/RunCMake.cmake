@@ -24,11 +24,11 @@ function(run_cmake test)
 
   set(top_src "${RunCMake_SOURCE_DIR}")
   set(top_bin "${RunCMake_BINARY_DIR}")
-  if(EXISTS ${top_src}/${test}-result.txt)
+  if(DEFINED RunCMake_TEST_EXPECT_RESULT)
+    set(expect_result "${RunCMake_TEST_EXPECT_RESULT}")
+  elseif(EXISTS ${top_src}/${test}-result.txt)
     file(READ ${top_src}/${test}-result.txt expect_result)
     string(REGEX REPLACE "\n+$" "" expect_result "${expect_result}")
-  elseif(DEFINED RunCMake_TEST_EXPECT_RESULT)
-    set(expect_result "${RunCMake_TEST_EXPECT_RESULT}")
   else()
     set(expect_result 0)
   endif()
@@ -43,7 +43,9 @@ function(run_cmake test)
   endif()
 
   foreach(o IN ITEMS stdout stderr config)
-    if(RunCMake-${o}-file AND EXISTS ${top_src}/${RunCMake-${o}-file})
+    if(DEFINED RunCMake_TEST_EXPECT_${o})
+      string(REGEX REPLACE "\n+$" "" expect_${o} "${RunCMake_TEST_EXPECT_${o}}")
+    elseif(RunCMake-${o}-file AND EXISTS ${top_src}/${RunCMake-${o}-file})
       file(READ ${top_src}/${RunCMake-${o}-file} expect_${o})
       string(REGEX REPLACE "\n+$" "" expect_${o} "${expect_${o}}")
     elseif(EXISTS ${top_src}/${test}-${o}-${platform_name}.txt)
@@ -52,8 +54,6 @@ function(run_cmake test)
     elseif(EXISTS ${top_src}/${test}-${o}.txt)
       file(READ ${top_src}/${test}-${o}.txt expect_${o})
       string(REGEX REPLACE "\n+$" "" expect_${o} "${expect_${o}}")
-    elseif(DEFINED RunCMake_TEST_EXPECT_${o})
-      string(REGEX REPLACE "\n+$" "" expect_${o} "${RunCMake_TEST_EXPECT_${o}}")
     else()
       unset(expect_${o})
     endif()
@@ -96,12 +96,17 @@ function(run_cmake test)
   else()
     set(maybe_timeout "")
   endif()
-  if(RunCMake-stdin-file AND EXISTS ${top_src}/${RunCMake-stdin-file})
+  if(RunCMake-stdin-file AND NOT IS_ABSOLUTE "${RunCMake-stdin-file}" AND EXISTS ${top_src}/${RunCMake-stdin-file})
     set(maybe_input_file INPUT_FILE ${top_src}/${RunCMake-stdin-file})
+  elseif(RunCMake-stdin-file AND IS_ABSOLUTE "${RunCMake-stdin-file}" AND EXISTS "${RunCMake-stdin-file}")
+    set(maybe_input_file INPUT_FILE ${RunCMake-stdin-file})
   elseif(EXISTS ${top_src}/${test}-stdin.txt)
     set(maybe_input_file INPUT_FILE ${top_src}/${test}-stdin.txt)
   else()
     set(maybe_input_file "")
+  endif()
+  if (RunCMake_QUIET_ERROR)
+    set(maybe_quiet_error "ERROR_QUIET")
   endif()
   if(NOT RunCMake_TEST_COMMAND)
     if(NOT DEFINED RunCMake_TEST_OPTIONS)
@@ -132,7 +137,7 @@ function(run_cmake test)
     endif()
     list(APPEND RunCMake_TEST_COMMAND
       -DRunCMake_TEST=${test}
-      --no-warn-unused-cli
+      -Wno-unused-cli
       )
   else()
     set(RunCMake_TEST_OPTIONS "")
@@ -155,6 +160,7 @@ function(run_cmake test)
       ENCODING UTF8
       ${maybe_timeout}
       ${maybe_input_file}
+      ${maybe_quiet_error}
       )]])
   else()
     set(expect_result "")
@@ -194,7 +200,7 @@ function(run_cmake test)
   # Remove incidental content from both stdout and stderr.
   string(CONCAT ignore_line_regex
     "(^|\n)((==[0-9]+=="
-    "|BullseyeCoverage"
+    "|[^\n]*BullseyeCoverage "
     "|[a-z]+\\([0-9]+\\) malloc:"
     "|clang[^:]*: warning: the object size sanitizer has no effect at -O0, but is explicitly enabled:"
     "|flang-new: warning: argument unused during compilation: .-flang-experimental-exec."
@@ -232,7 +238,7 @@ function(run_cmake test)
     )
   if(RunCMake_IGNORE_POLICY_VERSION_DEPRECATION)
     string(REGEX REPLACE [[
-^CMake Deprecation Warning at [^
+^CMake Warning \(deprecated\) at [^
 ]*CMakeLists.txt:1 \(cmake_minimum_required\):
   Compatibility with CMake < 3\.10 will be removed from a future version of
   CMake.
@@ -240,6 +246,8 @@ function(run_cmake test)
   Update the VERSION argument <min> value\.  Or, use the <min>\.\.\.<max> syntax
   to tell CMake that the project requires at least <min> but has been updated
   to work with policies introduced by <max> or earlier\.
+This warning is for project developers\.  Use -Wno-author or -Wno-deprecated
+to suppress it\.
 +
 ]] "" actual_stderr "${actual_stderr}")
   endif()
@@ -341,6 +349,31 @@ function(ensure_files_match expected_file actual_file)
       ${actual_file_content}\n
     ")
   endif()
+endfunction()
+
+function(RunCMake_check_file type file expect_content)
+  if(EXISTS "${file}")
+    file(READ "${file}" actual_content)
+    string(REPLACE "\r\n" "\n" actual_content "${actual_content}")
+    string(REGEX REPLACE "\n+$" "" actual_content "${actual_content}")
+    string(REPLACE "\t" "  " actual_content "${actual_content}")
+    if(NOT actual_content MATCHES "${expect_content}")
+      string(REPLACE "\n" "\n expect-${type}> " expect_content " expect-${type}> ${expect_content}")
+      string(REPLACE "\n" "\n actual-${type}> " actual_content " actual-${type}> ${actual_content}")
+      string(APPEND RunCMake_TEST_FAILED "${type} does not match that expected.\n"
+        "Expected ${type} to match:\n${expect_content}\n"
+        "Actual ${type}:\n${actual_content}\n"
+      )
+    endif()
+  else()
+    string(APPEND RunCMake_TEST_FAILED "${type} file does not exist:\n ${file}\n")
+  endif()
+  return(PROPAGATE RunCMake_TEST_FAILED)
+endfunction()
+
+function(RunCMake_check_slnx slnx_file expect_slnx)
+  RunCMake_check_file("slnx" "${slnx_file}" "${expect_slnx}")
+  return(PROPAGATE RunCMake_TEST_FAILED)
 endfunction()
 
 # Get the user id on unix if possible.

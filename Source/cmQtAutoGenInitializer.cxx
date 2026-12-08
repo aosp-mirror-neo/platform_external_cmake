@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <deque>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -30,6 +31,7 @@
 #include "cmAlgorithms.h"
 #include "cmCustomCommand.h"
 #include "cmCustomCommandLines.h"
+#include "cmDiagnostics.h"
 #include "cmEvaluatedTargetProperty.h"
 #include "cmGenExContext.h"
 #include "cmGeneratedFileStream.h"
@@ -326,8 +328,8 @@ cmQtAutoGen::ConfigStrings<std::vector<std::string>> generateListOptions(
 
 cmQtAutoGenInitializer::cmQtAutoGenInitializer(
   cmQtAutoGenGlobalInitializer* globalInitializer,
-  cmGeneratorTarget* genTarget, IntegerVersion const& qtVersion,
-  bool mocEnabled, bool uicEnabled, bool rccEnabled, bool globalAutogenTarget,
+  cmGeneratorTarget* genTarget, IntegerVersion qtVersion, bool mocEnabled,
+  bool uicEnabled, bool rccEnabled, bool globalAutogenTarget,
   bool globalAutoRccTarget)
   : GlobalInitializer(globalInitializer)
   , GenTarget(genTarget)
@@ -461,20 +463,31 @@ bool cmQtAutoGenInitializer::InitCustomTargets()
     // Collapsed current binary directory
     std::string const cbd = cmSystemTools::CollapseFullPath(
       std::string(), this->Makefile->GetCurrentBinaryDirectory());
+    std::string infoDir;
+    std::string buildDir;
+    auto idirkind = cmStateEnums::IntermediateDirKind::QtAutogenMetadata;
+    if (this->GenTarget->GetUseShortObjectNames(idirkind)) {
+      infoDir = cmSystemTools::CollapseFullPath(
+        std::string(),
+        cmStrCat(this->GenTarget->GetSupportDirectory(idirkind),
+                 "/autogen_info"));
+      buildDir = cmSystemTools::CollapseFullPath(
+        std::string(),
+        cmStrCat(this->GenTarget->GetSupportDirectory(idirkind), "/autogen"));
+    } else {
+      infoDir = cmStrCat(cbd, "/CMakeFiles/", this->GenTarget->GetName(),
+                         "_autogen.dir");
+      buildDir = cmStrCat(cbd, '/', this->GenTarget->GetName(), "_autogen");
+    }
 
     // Info directory
-    // TODO: Split this? `AutogenInfo.json` is expected to always be under the
-    // `CMakeFiles` directory, but not all generators places its `<tgt>.dir`
-    // directories there.
-    this->Dir.Info = cmStrCat(cbd, "/CMakeFiles/", this->GenTarget->GetName(),
-                              "_autogen.dir");
+    this->Dir.Info = infoDir;
     cmSystemTools::ConvertToUnixSlashes(this->Dir.Info);
 
     // Build directory
     this->Dir.Build = this->GenTarget->GetSafeProperty("AUTOGEN_BUILD_DIR");
     if (this->Dir.Build.empty()) {
-      this->Dir.Build =
-        cmStrCat(cbd, '/', this->GenTarget->GetName(), "_autogen");
+      this->Dir.Build = buildDir;
     }
     cmSystemTools::ConvertToUnixSlashes(this->Dir.Build);
     this->Dir.RelativeBuild =
@@ -521,8 +534,8 @@ bool cmQtAutoGenInitializer::InitCustomTargets()
         this->AutogenTarget.Parallel = static_cast<ParallelType>(propInt);
       } else {
         // Warn the project author that AUTOGEN_PARALLEL is not valid.
-        this->Makefile->IssueMessage(
-          MessageType::AUTHOR_WARNING,
+        this->Makefile->IssueDiagnostic(
+          cmDiagnostics::CMD_AUTHOR,
           cmStrCat("AUTOGEN_PARALLEL=\"", prop, "\" for target \"",
                    this->GenTarget->GetName(),
                    "\" is not valid. Using AUTOGEN_PARALLEL=1"));
@@ -544,8 +557,8 @@ bool cmQtAutoGenInitializer::InitCustomTargets()
             static_cast<maxCommandLineLengthType>(propInt);
         } else {
           // Warn the project author that AUTOGEN_PARALLEL is not valid.
-          this->Makefile->IssueMessage(
-            MessageType::AUTHOR_WARNING,
+          this->Makefile->IssueDiagnostic(
+            cmDiagnostics::CMD_AUTHOR,
             cmStrCat("AUTOGEN_COMMAND_LINE_LENGTH_MAX=\"", *value,
                      "\" for target \"", this->GenTarget->GetName(),
                      "\" is not valid. Using no limit for "
@@ -608,8 +621,8 @@ bool cmQtAutoGenInitializer::InitCustomTargets()
       // CMAKE_AUTOMOC_RELAXED_MODE
       if (this->Makefile->IsOn("CMAKE_AUTOMOC_RELAXED_MODE")) {
         this->Moc.RelaxedMode = true;
-        this->Makefile->IssueMessage(
-          MessageType::AUTHOR_WARNING,
+        this->Makefile->IssueDiagnostic(
+          cmDiagnostics::CMD_AUTHOR,
           cmStrCat("AUTOMOC: CMAKE_AUTOMOC_RELAXED_MODE is "
                    "deprecated an will be removed in the future.  Consider "
                    "disabling it and converting the target ",
@@ -1208,20 +1221,18 @@ bool cmQtAutoGenInitializer::InitScanFiles()
       for (MUFile const* muf : this->AutogenTarget.FilesGenerated) {
         files += cmStrCat("  ", Quoted(muf->FullPath), '\n');
       }
-      this->Makefile->IssueMessage(
-        MessageType::AUTHOR_WARNING,
+      this->Makefile->IssuePolicyWarning(
+        cmPolicies::CMP0071, {},
         cmStrCat(
-          cmPolicies::GetPolicyWarning(cmPolicies::CMP0071),
-          "\n"
           "For compatibility, CMake is excluding the GENERATED source "
-          "file(s):\n",
-          files, "from processing by ",
+          "file(s):\n"_s,
+          files, "from processing by "_s,
           cmQtAutoGen::Tools(this->Moc.Enabled, this->Uic.Enabled, false),
           ".  If any of the files should be processed, set CMP0071 to NEW.  "
           "If any of the files should not be processed, "
-          "explicitly exclude them by setting the source file property ",
-          property, ":\n  set_property(SOURCE file.h PROPERTY ", property,
-          " ON)\n"));
+          "explicitly exclude them by setting the source file property "_s,
+          property, ":\n  set_property(SOURCE file.h PROPERTY "_s, property,
+          " ON)"_s));
     }
   }
 
@@ -1240,19 +1251,17 @@ bool cmQtAutoGenInitializer::InitScanFiles()
     for (cmSourceFile const* sf : this->AutogenTarget.CMP0100HeadersWarn) {
       files += cmStrCat("  ", Quoted(sf->GetFullPath()), '\n');
     }
-    this->Makefile->IssueMessage(
-      MessageType::AUTHOR_WARNING,
+    this->Makefile->IssuePolicyWarning(
+      cmPolicies::CMP0100, {},
       cmStrCat(
-        cmPolicies::GetPolicyWarning(cmPolicies::CMP0100),
-        "\n"
-        "For compatibility, CMake is excluding the header file(s):\n",
-        files, "from processing by ",
+        "For compatibility, CMake is excluding the header file(s):\n"_s, files,
+        "from processing by "_s,
         cmQtAutoGen::Tools(this->Moc.Enabled, this->Uic.Enabled, false),
         ".  If any of the files should be processed, set CMP0100 to NEW.  "
         "If any of the files should not be processed, "
-        "explicitly exclude them by setting the source file property ",
-        property, ":\n  set_property(SOURCE file.hh PROPERTY ", property,
-        " ON)\n"));
+        "explicitly exclude them by setting the source file property "_s,
+        property, ":\n  set_property(SOURCE file.hh PROPERTY "_s, property,
+        " ON)"_s));
   }
 
   // Process qrc files
@@ -1279,11 +1288,18 @@ bool cmQtAutoGenInitializer::InitScanFiles()
       // Output file name
       if (this->MultiConfig && !this->GlobalGen->IsXcode() &&
           this->UseBetterGraph) {
-        qrc.OutputFile = cmStrCat(this->Dir.Build, '/', qrc.QrcPathChecksum,
-                                  "_$<CONFIG>/qrc_", qrc.QrcName, ".cpp");
+        this->ConfigFileNamesAndGenex(qrc.OutputFile, qrc.OutputFileGenex,
+                                      cmStrCat(this->Dir.Build, '/',
+                                               qrc.QrcPathChecksum, "/qrc_",
+                                               qrc.QrcName),
+                                      ".cpp"_s);
       } else {
-        qrc.OutputFile = cmStrCat(this->Dir.Build, '/', qrc.QrcPathChecksum,
-                                  "/qrc_", qrc.QrcName, ".cpp");
+        // For non-better-graph, all configs use the same file
+        std::string const outputFile =
+          cmStrCat(this->Dir.Build, '/', qrc.QrcPathChecksum, "/qrc_",
+                   qrc.QrcName, ".cpp");
+        this->ConfigFileNameCommon(qrc.OutputFile, outputFile);
+        qrc.OutputFileGenex = outputFile;
       }
       std::string const base = cmStrCat(this->Dir.Info, "/AutoRcc_",
                                         qrc.QrcName, '_', qrc.QrcPathChecksum);
@@ -1353,8 +1369,19 @@ bool cmQtAutoGenInitializer::InitAutogenTarget()
     auto const& gen = this->GlobalGen->GetName();
     return this->QtVersion >= IntegerVersion(5, 15) &&
       (gen.find("Ninja") != std::string::npos ||
-       gen.find("Make") != std::string::npos);
+       gen.find("Make") != std::string::npos ||
+       gen.find("Visual Studio") != std::string::npos || gen == "Xcode");
   }();
+
+  // Under VS, attach the autogen custom command to the origin target instead
+  // of creating separate targets, to reduce the number of targets loaded into
+  // the IDE.  The dependencies of the origin target then provide the ordering
+  // that '_autogen_timestamp_deps' provides otherwise.  The conditions match
+  // those of the PRE_BUILD event below, so that the '_autogen' target keeps
+  // existing wherever it did before depfiles were enabled for VS.
+  bool const attachToOrigin = useDepfile &&
+    this->AutogenTarget.DependFiles.empty() &&
+    !this->AutogenTarget.GlobalTarget && this->GlobalGen->IsVisualStudio();
 
   // Files provided by the autogen target
   std::vector<std::string> autogenByproducts;
@@ -1383,8 +1410,16 @@ bool cmQtAutoGenInitializer::InitAutogenTarget()
   if (this->Uic.Enabled) {
     for (auto const& file : this->Uic.UiHeaders) {
       this->AddGeneratedSource(file.first, this->Uic);
-      autogenByproducts.push_back(file.second);
+      if (!this->GlobalGen->IsFastbuild()) {
+        autogenByproducts.push_back(file.second);
+      }
     }
+  }
+
+  if (attachToOrigin) {
+    // Without an autogen target the timestamp command provides all byproducts.
+    cm::append(timestampByproducts, autogenByproducts);
+    autogenByproducts.clear();
   }
 
   // Compose target comment
@@ -1430,6 +1465,10 @@ bool cmQtAutoGenInitializer::InitAutogenTarget()
     }
     // Cannot use PRE_BUILD when a global autogen target is in place
     if (this->AutogenTarget.GlobalTarget) {
+      usePRE_BUILD = false;
+    }
+    // Cannot use PRE_BUILD with depfiles
+    if (useDepfile) {
       usePRE_BUILD = false;
     }
   }
@@ -1494,8 +1533,9 @@ bool cmQtAutoGenInitializer::InitAutogenTarget()
   } else {
 
     // Add link library target dependencies to the autogen target
-    // dependencies
-    if (this->AutogenTarget.DependOrigin) {
+    // dependencies.  Not needed when attaching to the origin target, which
+    // already depends on its own link libraries.
+    if (this->AutogenTarget.DependOrigin && !attachToOrigin) {
       // add_dependencies/addUtility do not support generator expressions.
       // We depend only on the libraries found in all configs therefore.
       std::map<cmGeneratorTarget const*, std::size_t> targetsPartOfAllConfigs;
@@ -1532,41 +1572,43 @@ bool cmQtAutoGenInitializer::InitAutogenTarget()
     if (useDepfile) {
       // Create a custom command that generates a timestamp file and
       // has a depfile assigned. The depfile is created by JobDepFilesMergeT.
-      //
-      // Also create an additional '_autogen_timestamp_deps' that the custom
-      // command will depend on. It will have no sources or commands to
-      // execute, but it will have dependencies that would originally be
-      // assigned to the pre-Qt 5.15 'autogen' target. These dependencies will
-      // serve as a list of order-only dependencies for the custom command,
-      // without forcing the custom command to re-execute.
-      //
-      // The dependency tree would then look like
-      // '_autogen_timestamp_deps (order-only)' <- '/timestamp' file <-
-      // '_autogen' target.
-      auto const timestampTargetName =
-        cmStrCat(this->GenTarget->GetName(), "_autogen_timestamp_deps");
+      if (!attachToOrigin) {
+        // Also create an additional '_autogen_timestamp_deps' that the custom
+        // command will depend on. It will have no sources or commands to
+        // execute, but it will have dependencies that would originally be
+        // assigned to the pre-Qt 5.15 'autogen' target. These dependencies
+        // will serve as a list of order-only dependencies for the custom
+        // command, without forcing the custom command to re-execute.
+        //
+        // The dependency tree would then look like
+        // '_autogen_timestamp_deps (order-only)' <- '/timestamp' file <-
+        // '_autogen' target.
+        auto const timestampTargetName =
+          cmStrCat(this->GenTarget->GetName(), "_autogen_timestamp_deps");
 
-      auto cc = cm::make_unique<cmCustomCommand>();
-      cc->SetWorkingDirectory(this->Dir.Work.c_str());
-      cc->SetDepends(dependencies);
-      cc->SetEscapeOldStyle(false);
-      timestampTarget = this->LocalGen->AddUtilityCommand(timestampTargetName,
-                                                          true, std::move(cc));
+        auto cc = cm::make_unique<cmCustomCommand>();
+        cc->SetWorkingDirectory(this->Dir.Work.c_str());
+        cc->SetDepends(dependencies);
+        cc->SetEscapeOldStyle(false);
+        timestampTarget = this->LocalGen->AddUtilityCommand(
+          timestampTargetName, true, std::move(cc));
 
-      this->LocalGen->AddGeneratorTarget(
-        cm::make_unique<cmGeneratorTarget>(timestampTarget, this->LocalGen));
+        this->LocalGen->AddGeneratorTarget(
+          cm::make_unique<cmGeneratorTarget>(timestampTarget, this->LocalGen));
 
-      // Set FOLDER property on the timestamp target, so it appears in the
-      // appropriate folder in an IDE or in the file api.
-      if (!this->TargetsFolder.empty()) {
-        timestampTarget->SetProperty("FOLDER", this->TargetsFolder);
+        // Set FOLDER property on the timestamp target, so it appears in the
+        // appropriate folder in an IDE or in the file api.
+        if (!this->TargetsFolder.empty()) {
+          timestampTarget->SetProperty("FOLDER", this->TargetsFolder);
+        }
+
+        // Make '/timestamp' file depend on '_autogen_timestamp_deps'.
+        dependencies.clear();
+        dependencies.push_back(timestampTargetName);
       }
 
-      // Make '/timestamp' file depend on '_autogen_timestamp_deps' and on the
-      // moc and uic executables (whichever are enabled).
-      dependencies.clear();
-      dependencies.push_back(timestampTargetName);
-
+      // Make '/timestamp' file depend on the moc and uic executables
+      // (whichever are enabled).
       AddAutogenExecutableToDependencies(this->Moc, dependencies);
       AddAutogenExecutableToDependencies(this->Uic, dependencies);
       std::string outputFile;
@@ -1592,7 +1634,8 @@ bool cmQtAutoGenInitializer::InitAutogenTarget()
         for (std::string const& config : this->ConfigsList) {
           auto tempTimestampFileName = timestampFileWithoutConfig + config;
           auto tempDepFile = depFileWithoutConfig + config;
-          outputFileWithConfig.Config[config] = tempTimestampFileName;
+          outputFileWithConfig.Config[config] =
+            cmStrCat(this->Dir.Build, '/', tempTimestampFileName);
           this->AutogenTarget.DepFileRuleName.Config[config] =
             cmStrCat(this->Dir.RelativeBuild, '/', tempTimestampFileName);
           this->AutogenTarget.DepFile.Config[config] = tempDepFile;
@@ -1610,7 +1653,7 @@ bool cmQtAutoGenInitializer::InitAutogenTarget()
           { cmSystemTools::GetCMakeCommand(), "-E", "touch", outputFile }));
         this->AddGeneratedSource(outputFile, this->Moc);
       }
-      cc = cm::make_unique<cmCustomCommand>();
+      auto cc = cm::make_unique<cmCustomCommand>();
       cc->SetOutputs(outputFile);
       cc->SetByproducts(timestampByproducts);
       cc->SetDepends(dependencies);
@@ -1627,48 +1670,57 @@ bool cmQtAutoGenInitializer::InitAutogenTarget()
       autogenComment.clear();
     }
 
-    // Create autogen target
-    auto cc = cm::make_unique<cmCustomCommand>();
-    cc->SetWorkingDirectory(this->Dir.Work.c_str());
-    cc->SetByproducts(autogenByproducts);
-    cc->SetDepends(dependencies);
-    cc->SetCommandLines(commandLines);
-    cc->SetEscapeOldStyle(false);
-    cc->SetComment(autogenComment.c_str());
-    cmTarget* autogenTarget = this->LocalGen->AddUtilityCommand(
-      this->AutogenTarget.Name, true, std::move(cc));
-    // Create autogen generator target
-    this->LocalGen->AddGeneratorTarget(
-      cm::make_unique<cmGeneratorTarget>(autogenTarget, this->LocalGen));
-
-    // Order the autogen target(s) just before the original target.
-    cmTarget* orderTarget = timestampTarget ? timestampTarget : autogenTarget;
-    // Forward origin utilities to autogen target
-    if (this->AutogenTarget.DependOrigin) {
-      for (BT<std::pair<std::string, bool>> const& depName :
-           this->GenTarget->GetUtilities()) {
-        orderTarget->AddUtility(depName.Value.first, false, this->Makefile);
+    if (attachToOrigin) {
+      // Add additional autogen target dependencies to the origin target
+      for (cmTarget const* depTarget : this->AutogenTarget.DependTargets) {
+        this->GenTarget->Target->AddUtility(depTarget->GetName(), false,
+                                            this->Makefile);
       }
-    }
+    } else {
+      // Create autogen target
+      auto cc = cm::make_unique<cmCustomCommand>();
+      cc->SetWorkingDirectory(this->Dir.Work.c_str());
+      cc->SetByproducts(autogenByproducts);
+      cc->SetDepends(dependencies);
+      cc->SetCommandLines(commandLines);
+      cc->SetEscapeOldStyle(false);
+      cc->SetComment(autogenComment.c_str());
+      cmTarget* autogenTarget = this->LocalGen->AddUtilityCommand(
+        this->AutogenTarget.Name, true, std::move(cc));
+      // Create autogen generator target
+      this->LocalGen->AddGeneratorTarget(
+        cm::make_unique<cmGeneratorTarget>(autogenTarget, this->LocalGen));
 
-    // Add additional autogen target dependencies to autogen target
-    for (cmTarget const* depTarget : this->AutogenTarget.DependTargets) {
-      orderTarget->AddUtility(depTarget->GetName(), false, this->Makefile);
-    }
+      // Order the autogen target(s) just before the original target.
+      cmTarget* orderTarget =
+        timestampTarget ? timestampTarget : autogenTarget;
+      // Forward origin utilities to autogen target
+      if (this->AutogenTarget.DependOrigin) {
+        for (BT<std::pair<std::string, bool>> const& depName :
+             this->GenTarget->GetUtilities()) {
+          orderTarget->AddUtility(depName.Value.first, false, this->Makefile);
+        }
+      }
 
-    // Set FOLDER property in autogen target
-    if (!this->TargetsFolder.empty()) {
-      autogenTarget->SetProperty("FOLDER", this->TargetsFolder);
-    }
+      // Add additional autogen target dependencies to autogen target
+      for (cmTarget const* depTarget : this->AutogenTarget.DependTargets) {
+        orderTarget->AddUtility(depTarget->GetName(), false, this->Makefile);
+      }
 
-    // Add autogen target to the origin target dependencies
-    this->GenTarget->Target->AddUtility(this->AutogenTarget.Name, false,
-                                        this->Makefile);
+      // Set FOLDER property in autogen target
+      if (!this->TargetsFolder.empty()) {
+        autogenTarget->SetProperty("FOLDER", this->TargetsFolder);
+      }
 
-    // Add autogen target to the global autogen target dependencies
-    if (this->AutogenTarget.GlobalTarget) {
-      this->GlobalInitializer->AddToGlobalAutoGen(this->LocalGen,
-                                                  this->AutogenTarget.Name);
+      // Add autogen target to the origin target dependencies
+      this->GenTarget->Target->AddUtility(this->AutogenTarget.Name, false,
+                                          this->Makefile);
+
+      // Add autogen target to the global autogen target dependencies
+      if (this->AutogenTarget.GlobalTarget) {
+        this->GlobalInitializer->AddToGlobalAutoGen(this->LocalGen,
+                                                    this->AutogenTarget.Name);
+      }
     }
   }
 
@@ -1713,12 +1765,23 @@ bool cmQtAutoGenInitializer::InitRccTargets()
     // Register info file as generated by CMake
     this->Makefile->AddCMakeOutputFile(qrc.InfoFile);
     // Register file at target
-    {
-      cmSourceFile* sf = this->AddGeneratedSource(qrc.OutputFile, this->Rcc);
-      sf->SetProperty("SKIP_UNITY_BUILD_INCLUSION", "On");
+    this->AddGeneratedSource(qrc.OutputFile, this->Rcc);
+
+    // Set SKIP_UNITY_BUILD_INCLUSION property on generated source(s)
+    auto setSkipUnity = [this](std::string const& path) {
+      if (cmSourceFile* sf = this->Makefile->GetSource(path)) {
+        sf->SetProperty("SKIP_UNITY_BUILD_INCLUSION", "On");
+      }
+    };
+    if (!this->MultiConfig || this->GlobalGen->IsXcode()) {
+      setSkipUnity(qrc.OutputFile.Default);
+    } else {
+      for (auto const& p : qrc.OutputFile.Config) {
+        setSkipUnity(p.second);
+      }
     }
 
-    std::vector<std::string> ccOutput{ qrc.OutputFile };
+    std::vector<std::string> ccOutput{ qrc.OutputFileGenex };
 
     // Add the .qrc and info file to the custom command dependencies
     std::vector<std::string> ccDepends{ qrc.QrcFile, qrc.InfoFile };
@@ -1962,7 +2025,7 @@ bool cmQtAutoGenInitializer::SetupWriteAutogenInfo()
     info.SetBool("MOC_RELAXED_MODE", this->Moc.RelaxedMode);
     info.SetBool("MOC_PATH_PREFIX", this->Moc.PathPrefix);
 
-    EvaluatedTargetPropertyEntries InterfaceAutoMocMacroNamesEntries;
+    cm::EvaluatedTargetPropertyEntries InterfaceAutoMocMacroNamesEntries;
 
     if (this->MultiConfig) {
       for (auto const& cfg : this->ConfigsList) {
@@ -1971,10 +2034,10 @@ bool cmQtAutoGenInitializer::SetupWriteAutogenInfo()
           cmGeneratorExpressionDAGChecker dagChecker{
             this->GenTarget, "AUTOMOC_MACRO_NAMES", nullptr, nullptr, context,
           };
-          AddInterfaceEntries(this->GenTarget, "INTERFACE_AUTOMOC_MACRO_NAMES",
-                              context, &dagChecker,
-                              InterfaceAutoMocMacroNamesEntries,
-                              IncludeRuntimeInterface::Yes);
+          cm::AddInterfaceEntries(
+            this->GenTarget, "INTERFACE_AUTOMOC_MACRO_NAMES", context,
+            &dagChecker, InterfaceAutoMocMacroNamesEntries,
+            cm::IncludeRuntimeInterface::Yes);
         }
       }
     } else {
@@ -1984,7 +2047,7 @@ bool cmQtAutoGenInitializer::SetupWriteAutogenInfo()
       };
       AddInterfaceEntries(
         this->GenTarget, "INTERFACE_AUTOMOC_MACRO_NAMES", context, &dagChecker,
-        InterfaceAutoMocMacroNamesEntries, IncludeRuntimeInterface::Yes);
+        InterfaceAutoMocMacroNamesEntries, cm::IncludeRuntimeInterface::Yes);
     }
 
     for (auto const& entry : InterfaceAutoMocMacroNamesEntries.Entries) {
@@ -2013,9 +2076,23 @@ bool cmQtAutoGenInitializer::SetupWriteAutogenInfo()
       this->GenTarget->Makefile->GetSafeDefinition(CompileOptionFlag);
 
     if (!CompileOptionValue.empty()) {
-      if (this->Moc.PredefsCmd.size() >= 3) {
-        this->Moc.PredefsCmd.insert(this->Moc.PredefsCmd.begin() + 1,
-                                    CompileOptionValue);
+      // Determine where to insert the compile option (e.g., -std=gnu++23).
+      // CMAKE_CXX_COMPILER_PREDEFINES_COMMAND is built as:
+      //   [CMAKE_CXX_COMPILER, CMAKE_CXX_COMPILER_ARG1, predefs_flags...]
+      // We need to insert after all compiler elements, before predefs flags.
+      size_t compilerElements = 1; // CMAKE_CXX_COMPILER
+
+      cmValue compilerArg1 =
+        this->Makefile->GetDefinition("CMAKE_CXX_COMPILER_ARG1");
+      if (compilerArg1 && !compilerArg1->empty()) {
+        std::vector<std::string> arg1List;
+        cmSystemTools::ParseUnixCommandLine(compilerArg1->c_str(), arg1List);
+        compilerElements += arg1List.size();
+      }
+
+      if (this->Moc.PredefsCmd.size() > compilerElements) {
+        this->Moc.PredefsCmd.insert(
+          this->Moc.PredefsCmd.begin() + compilerElements, CompileOptionValue);
       }
     }
     info.SetArray("MOC_PREDEFS_CMD", this->Moc.PredefsCmd);
@@ -2080,7 +2157,8 @@ bool cmQtAutoGenInitializer::SetupWriteRccInfo()
     // qrc file
     info.Set("SOURCE", qrc.QrcFile);
     info.Set("OUTPUT_CHECKSUM", qrc.QrcPathChecksum);
-    info.Set("OUTPUT_NAME", cmSystemTools::GetFilenameName(qrc.OutputFile));
+    info.Set("OUTPUT_NAME",
+             cmSystemTools::GetFilenameName(qrc.OutputFileGenex));
     info.SetArray("OPTIONS", qrc.Options);
     info.SetConfigArray("INPUTS", qrc.Resources);
 
@@ -2094,6 +2172,8 @@ cmSourceFile* cmQtAutoGenInitializer::RegisterGeneratedSource(
   std::string const& filename)
 {
   cmSourceFile* gFile = this->Makefile->GetOrCreateSource(filename, true);
+  gFile->SetSpecialSourceType(
+    cmSourceFile::SpecialSourceType::QtAutogenSource);
   gFile->MarkAsGenerated();
   gFile->SetProperty("SKIP_AUTOGEN", "1");
   gFile->SetProperty("SKIP_LINTING", "ON");
@@ -2204,6 +2284,17 @@ void cmQtAutoGenInitializer::ConfigFileNamesAndGenex(
     genex = cmStrCat(prefix, "_$<CONFIG>"_s, suffix);
   } else {
     genex = configString.Default;
+  }
+}
+
+void cmQtAutoGenInitializer::ConfigFileNameCommon(ConfigString& configString,
+                                                  std::string const& fileName)
+{
+  configString.Default = fileName;
+  if (this->MultiConfig) {
+    for (auto const& cfg : this->ConfigsList) {
+      configString.Config[cfg] = fileName;
+    }
   }
 }
 
@@ -2526,10 +2617,8 @@ bool cmQtAutoGenInitializer::GetQtExecutable(GenVarsT& genVars,
     if (this->MultiConfig && this->UseBetterGraph) {
       for (auto const& config : this->ConfigsList) {
         if (!genVars.ExecutableFeatures.Config[config]) {
-          if (!genVars.ExecutableFeatures.Config[config]) {
-            print_err(err);
-            return false;
-          }
+          print_err(err);
+          return false;
         }
       }
     } else {

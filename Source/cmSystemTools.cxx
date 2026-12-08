@@ -58,7 +58,6 @@
 #  include <cm3p/archive_entry.h>
 
 #  include "cmArchiveWrite.h"
-#  include "cmLocale.h"
 #  ifndef __LA_INT64_T
 #    define __LA_INT64_T la_int64_t
 #  endif
@@ -77,7 +76,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -99,9 +97,12 @@
 #include <fcntl.h>
 
 #include "cmsys/Directory.hxx"
-#include "cmsys/Encoding.hxx"
+#ifdef _WIN32
+#  include "cmsys/Encoding.hxx"
+#endif
 #include "cmsys/FStream.hxx"
 #include "cmsys/RegularExpression.hxx"
+#include "cmsys/String.h"
 #include "cmsys/System.h"
 
 #if defined(_WIN32)
@@ -366,6 +367,14 @@ RealSystem RealOS;
 
 } // namespace
 
+#if defined(_WIN32) || defined(__APPLE__)
+cmsys::Status cmSystemTools::ReadNameOnDisk(std::string const& path,
+                                            std::string& name)
+{
+  return ::ReadNameOnDisk(path, name);
+}
+#endif
+
 #if !defined(HAVE_ENVIRON_NOT_REQUIRE_PROTOTYPE)
 // For GetEnvironmentVariables
 #  if defined(_WIN32)
@@ -376,16 +385,28 @@ extern char** environ; // NOLINT(readability-redundant-declaration)
 #endif
 
 #if !defined(CMAKE_BOOTSTRAP)
-static std::string cm_archive_entry_pathname(struct archive_entry* entry)
+// Get path that was read from the archive.
+static char const* cm_archive_entry_pathname(struct archive_entry* entry)
 {
-  return cmsys::Encoding::ToNarrow(archive_entry_pathname_w(entry));
+#  ifdef _WIN32
+  // libarchive converts the archive's encoding to our UTF-8 encoding.
+  return archive_entry_pathname_utf8(entry);
+#  else
+  // libarchive converts the archive's encoding to our locale's encoding.
+  return archive_entry_pathname(entry);
+#  endif
 }
 
-static int cm_archive_read_open_file(struct archive* a, char const* file,
-                                     int block_size)
+// Open archive file for reading.
+static int cm_archive_read_open_filename(struct archive* a, char const* file,
+                                         int block_size)
 {
+#  ifdef _WIN32
   std::wstring wfile = cmsys::Encoding::ToWide(file);
   return archive_read_open_filename_w(a, wfile.c_str(), block_size);
+#  else
+  return archive_read_open_filename(a, file, block_size);
+#  endif
 }
 #endif
 
@@ -442,28 +463,6 @@ void cmSystemTools::ExpandRegistryValues(std::string& source,
   }
 }
 #endif
-
-// Return a lower case string
-std::string cmSystemTools::LowerCase(cm::string_view s)
-{
-  std::string n;
-  n.resize(s.size());
-  for (size_t i = 0; i < s.size(); i++) {
-    n[i] = static_cast<std::string::value_type>(tolower(s[i]));
-  }
-  return n;
-}
-
-// Return an upper case string
-std::string cmSystemTools::UpperCase(cm::string_view s)
-{
-  std::string n;
-  n.resize(s.size());
-  for (size_t i = 0; i < s.size(); i++) {
-    n[i] = static_cast<std::string::value_type>(toupper(s[i]));
-  }
-  return n;
-}
 
 std::string cmSystemTools::HelpFileName(cm::string_view str)
 {
@@ -582,7 +581,7 @@ void cmSystemTools::ParseWindowsCommandLine(char const* command,
     } else {
       arg.append(backslashes, '\\');
       backslashes = 0;
-      if (cmIsSpace(*c)) {
+      if (cmsysString_isspace(*c)) {
         if (in_quotes) {
           arg.append(1, *c);
         } else if (in_argument) {
@@ -642,7 +641,7 @@ std::vector<std::string> cmSystemTools::HandleResponseFile(
 {
   std::vector<std::string> arg_full;
   for (std::string const& arg : cmMakeRange(argBeg, argEnd)) {
-    if (cmHasLiteralPrefix(arg, "@")) {
+    if (cmHasPrefix(arg, '@')) {
       cmsys::ifstream responseFile(arg.substr(1).c_str(), std::ios::in);
       if (!responseFile) {
         std::string error = cmStrCat("failed to open for reading (",
@@ -741,7 +740,7 @@ bool cmSystemTools::SplitProgramFromArgs(std::string const& command,
   char const* c = command.c_str();
 
   // Skip leading whitespace.
-  while (cmIsSpace(*c)) {
+  while (cmsysString_isspace(*c)) {
     ++c;
   }
 
@@ -771,7 +770,7 @@ bool cmSystemTools::SplitProgramFromArgs(std::string const& command,
       in_double = true;
     } else if (*c == '\'') {
       in_single = true;
-    } else if (cmIsSpace(*c)) {
+    } else if (cmsysString_isspace(*c)) {
       break;
     } else {
       program += *c;
@@ -856,10 +855,12 @@ bool cmSystemTools::RunSingleCommand(std::vector<std::string> const& command,
                                      std::string* captureStdOut,
                                      std::string* captureStdErr, int* retVal,
                                      char const* dir, OutputOption outputflag,
-                                     cmDuration timeout, Encoding encoding)
+                                     cmDuration timeout, Encoding encoding,
+                                     std::vector<std::string> env)
 {
   cmUVProcessChainBuilder builder;
   builder.SetExternalStream(cmUVProcessChainBuilder::Stream_INPUT, stdin)
+    .SetEnvironment(std::move(env))
     .AddCommand(command);
   if (dir) {
     builder.SetWorkingDirectory(dir);
@@ -890,14 +891,13 @@ bool cmSystemTools::RunSingleCommand(std::vector<std::string> const& command,
         auto* timedOutPtr = static_cast<bool*>(t->data);
         *timedOutPtr = true;
       },
-      static_cast<uint64_t>(timeout.count() * 1000.0), 0);
+      static_cast<uint64_t>(timeout.count() * 1000.0), 0,
+      cm::uv_update_time::yes);
   }
 
   std::vector<char> tempStdOut;
   std::vector<char> tempStdErr;
-  cm::uv_pipe_ptr outStream;
   bool outFinished = true;
-  cm::uv_pipe_ptr errStream;
   bool errFinished = true;
   cmProcessOutput processOutput(encoding);
   std::unique_ptr<cmUVStreamReadHandle> outputHandle;
@@ -905,21 +905,14 @@ bool cmSystemTools::RunSingleCommand(std::vector<std::string> const& command,
   if (outputflag != OUTPUT_PASSTHROUGH &&
       (captureStdOut || captureStdErr || outputflag != OUTPUT_NONE)) {
     auto startRead =
-      [&outputflag, &processOutput,
-       &chain](cm::uv_pipe_ptr& pipe, int stream, std::string* captureStd,
-               std::vector<char>& tempStd, int id,
-               void (*outputFunc)(std::string const&),
-               bool& finished) -> std::unique_ptr<cmUVStreamReadHandle> {
-      if (stream < 0) {
-        return nullptr;
-      }
-
-      pipe.init(chain.GetLoop(), 0);
-      uv_pipe_open(pipe, stream);
-
+      [&outputflag, &processOutput](
+        uv_stream_t* stream, std::string* captureStd,
+        std::vector<char>& tempStd, int id,
+        void (*outputFunc)(std::string const&),
+        bool& finished) -> std::unique_ptr<cmUVStreamReadHandle> {
       finished = false;
       return cmUVStreamRead(
-        pipe,
+        stream,
         [outputflag, &processOutput, captureStd, &tempStd, id,
          outputFunc](std::vector<char> data) {
           // Translate NULL characters in the output into valid text.
@@ -950,13 +943,11 @@ bool cmSystemTools::RunSingleCommand(std::vector<std::string> const& command,
         });
     };
 
-    outputHandle =
-      startRead(outStream, chain.OutputStream(), captureStdOut, tempStdOut, 1,
-                cmSystemTools::Stdout, outFinished);
-    if (chain.OutputStream() != chain.ErrorStream()) {
-      errorHandle =
-        startRead(errStream, chain.ErrorStream(), captureStdErr, tempStdErr, 2,
-                  cmSystemTools::Stderr, errFinished);
+    outputHandle = startRead(chain.OutputStream(), captureStdOut, tempStdOut,
+                             1, cmSystemTools::Stdout, outFinished);
+    if (chain.ErrorStream()) {
+      errorHandle = startRead(chain.ErrorStream(), captureStdErr, tempStdErr,
+                              2, cmSystemTools::Stderr, errFinished);
     }
   }
 
@@ -975,6 +966,7 @@ bool cmSystemTools::RunSingleCommand(std::vector<std::string> const& command,
 
   bool result = true;
   if (timedOut) {
+    chain.Terminate();
     char const* error_str = "Process terminated due to timeout\n";
     if (outputflag != OUTPUT_NONE) {
       std::cerr << error_str << std::endl;
@@ -1357,7 +1349,7 @@ std::string cmSystemTools::GetRealPathResolvingWindowsSubst(
   }
   // Normalize to upper-case drive letter as cm::PathResolver does.
   if (resolved_path.size() > 1 && resolved_path[1] == ':') {
-    resolved_path[0] = toupper(resolved_path[0]);
+    resolved_path[0] = cmsysString_toupper(resolved_path[0]);
   }
   return resolved_path;
 #else
@@ -1379,10 +1371,10 @@ std::string cmSystemTools::GetRealPath(std::string const& path,
   // limitation to otherwise preserve susbt drives.
   if (resolved_path.size() >= 2 && resolved_path[1] == ':' &&
       path.size() >= 2 && path[1] == ':' &&
-      toupper(resolved_path[0]) != toupper(path[0])) {
+      cmsysString_toupper(resolved_path[0]) != cmsysString_toupper(path[0])) {
     // FIXME: Add thread_local or mutex if we use threads.
     static std::map<char, std::string> substMap;
-    char const drive = static_cast<char>(toupper(path[0]));
+    char const drive = static_cast<char>(cmsysString_toupper(path[0]));
     std::string maybe_subst = cmStrCat(drive, ":/");
     auto smi = substMap.find(drive);
     if (smi == substMap.end()) {
@@ -1571,6 +1563,18 @@ cmSystemTools::CopyResult cmSystemTools::CopySingleFile(
         return CopyResult::Success;
       }
       break;
+    case CopyWhen::OnlyIfNewer: {
+      if (!SystemTools::FileExists(newname)) {
+        break;
+      }
+      int timeResult = 0;
+      cmsys::Status timeStatus =
+        cmsys::SystemTools::FileTimeCompare(oldname, newname, &timeResult);
+      if (timeStatus.IsSuccess() && timeResult <= 0) {
+        return CopyResult::Success;
+      }
+      break;
+    }
   }
 
   mode_t perm = 0;
@@ -1724,7 +1728,13 @@ cmSystemTools::RenameResult cmSystemTools::RenameFile(
   // On UNIX we have OS-provided calls to create 'newname' atomically.
   if (replace == Replace::No) {
     if (link(oldname.c_str(), newname.c_str()) == 0) {
-      return RenameResult::Success;
+      if (unlink(oldname.c_str()) == 0) {
+        return RenameResult::Success;
+      }
+      if (err) {
+        *err = cmsys::Status::POSIX_errno().GetString();
+      }
+      return RenameResult::Failure;
     }
     if (errno == EEXIST) {
       return RenameResult::NoReplace;
@@ -1770,9 +1780,9 @@ void cmSystemTools::Glob(std::string const& directory,
     unsigned int i;
     numf = d.GetNumberOfFiles();
     for (i = 0; i < numf; i++) {
-      std::string fname = d.GetFile(i);
+      std::string const& fname = d.GetFileName(i);
       if (reg.find(fname)) {
-        files.push_back(std::move(fname));
+        files.push_back(fname);
       }
     }
   }
@@ -1792,9 +1802,9 @@ void cmSystemTools::GlobDirs(std::string const& path,
   cmsys::Directory d;
   if (d.Load(startPath)) {
     for (unsigned int i = 0; i < d.GetNumberOfFiles(); ++i) {
-      if ((std::string(d.GetFile(i)) != ".") &&
-          (std::string(d.GetFile(i)) != "..")) {
-        std::string fname = cmStrCat(startPath, '/', d.GetFile(i));
+      std::string const& f = d.GetFileName(i);
+      if (f != "." && f != "..") {
+        std::string fname = cmStrCat(startPath, '/', f);
         if (cmSystemTools::FileIsDirectory(fname)) {
           fname += finishPath;
           cmSystemTools::GlobDirs(fname, files);
@@ -1814,7 +1824,7 @@ bool cmSystemTools::SimpleGlob(std::string const& glob,
   }
   std::string path = cmSystemTools::GetFilenamePath(glob);
   std::string ppath = cmSystemTools::GetFilenameName(glob);
-  ppath = ppath.substr(0, ppath.size() - 1);
+  ppath.pop_back();
   if (path.empty()) {
     path = "/";
   }
@@ -1823,14 +1833,13 @@ bool cmSystemTools::SimpleGlob(std::string const& glob,
   cmsys::Directory d;
   if (d.Load(path)) {
     for (unsigned int i = 0; i < d.GetNumberOfFiles(); ++i) {
-      if ((std::string(d.GetFile(i)) != ".") &&
-          (std::string(d.GetFile(i)) != "..")) {
+      std::string const& sfname = d.GetFileName(i);
+      if (sfname != "." && sfname != "..") {
         std::string fname = path;
         if (path.back() != '/') {
           fname += "/";
         }
-        fname += d.GetFile(i);
-        std::string sfname = d.GetFile(i);
+        fname += sfname;
         if (type > 0 && cmSystemTools::FileIsDirectory(fname)) {
           continue;
         }
@@ -2008,7 +2017,7 @@ std::string cmSystemTools::RelativeIfUnder(std::string const& top,
   if (in == top) {
     out = ".";
   } else if (cmSystemTools::IsSubDirectory(in, top)) {
-    out = in.substr(top.size() + 1);
+    out = in.substr(top.size() + (top.back() == '/' ? 0 : 1));
   } else {
     out = in;
   }
@@ -2083,6 +2092,9 @@ std::string cmSystemTools::ToNormalizedPathOnDisk(std::string p)
   static Resolver<Policies::LogicalPath> const resolver(RealOS);
 #endif
   resolver.Resolve(std::move(p), p);
+#ifdef __clang_analyzer__ /* cplusplus.Move */
+  p.clear();
+#endif
   return p;
 }
 
@@ -2100,165 +2112,28 @@ bool cmSystemTools::UnsetEnv(char const* value)
 std::vector<std::string> cmSystemTools::GetEnvironmentVariables()
 {
   std::vector<std::string> env;
-  int cc;
 #  ifdef _WIN32
-  // if program starts with main, _wenviron is initially NULL, call to
-  // _wgetenv and create wide-character string environment
-  _wgetenv(L"");
-  for (cc = 0; _wenviron[cc]; ++cc) {
-    env.emplace_back(cmsys::Encoding::ToNarrow(_wenviron[cc]));
+  struct EnvDeleter
+  {
+    void operator()(wchar_t* p) const { FreeEnvironmentStringsW(p); }
+  };
+
+  auto block = std::unique_ptr<wchar_t, EnvDeleter>(GetEnvironmentStringsW());
+  if (!block) {
+    return env;
+  }
+
+  for (wchar_t const* p = block.get(); *p; p += wcslen(p) + 1) {
+    if (p[0] != L'=') {
+      env.emplace_back(cmsys::Encoding::ToNarrow(p));
+    }
   }
 #  else
-  for (cc = 0; environ[cc]; ++cc) {
+  for (int cc = 0; environ[cc]; ++cc) {
     env.emplace_back(environ[cc]);
   }
 #  endif
   return env;
-}
-
-void cmSystemTools::AppendEnv(std::vector<std::string> const& env)
-{
-  for (std::string const& var : env) {
-    cmSystemTools::PutEnv(var);
-  }
-}
-
-void cmSystemTools::EnvDiff::AppendEnv(std::vector<std::string> const& env)
-{
-  for (std::string const& var : env) {
-    this->PutEnv(var);
-  }
-}
-
-void cmSystemTools::EnvDiff::PutEnv(std::string const& env)
-{
-  auto const eq_loc = env.find('=');
-  if (eq_loc != std::string::npos) {
-    std::string name = env.substr(0, eq_loc);
-    diff[name] = env.substr(eq_loc + 1);
-  } else {
-    this->UnPutEnv(env);
-  }
-}
-
-void cmSystemTools::EnvDiff::UnPutEnv(std::string const& env)
-{
-  diff[env] = cm::nullopt;
-}
-
-bool cmSystemTools::EnvDiff::ParseOperation(std::string const& envmod)
-{
-  char path_sep = GetSystemPathlistSeparator();
-
-  auto apply_diff = [this](std::string const& name,
-                           std::function<void(std::string&)> const& apply) {
-    cm::optional<std::string> old_value = diff[name];
-    std::string output;
-    if (old_value) {
-      output = *old_value;
-    } else {
-      char const* curval = cmSystemTools::GetEnv(name);
-      if (curval) {
-        output = curval;
-      }
-    }
-    apply(output);
-    diff[name] = output;
-  };
-
-  // Split on `=`
-  auto const eq_loc = envmod.find_first_of('=');
-  if (eq_loc == std::string::npos) {
-    cmSystemTools::Error(cmStrCat(
-      "Error: Missing `=` after the variable name in: ", envmod, '\n'));
-    return false;
-  }
-
-  auto const name = envmod.substr(0, eq_loc);
-
-  // Split value on `:`
-  auto const op_value_start = eq_loc + 1;
-  auto const colon_loc = envmod.find_first_of(':', op_value_start);
-  if (colon_loc == std::string::npos) {
-    cmSystemTools::Error(
-      cmStrCat("Error: Missing `:` after the operation in: ", envmod, '\n'));
-    return false;
-  }
-  auto const op = envmod.substr(op_value_start, colon_loc - op_value_start);
-
-  auto const value_start = colon_loc + 1;
-  auto const value = envmod.substr(value_start);
-
-  // Determine what to do with the operation.
-  if (op == "reset"_s) {
-    auto entry = diff.find(name);
-    if (entry != diff.end()) {
-      diff.erase(entry);
-    }
-  } else if (op == "set"_s) {
-    diff[name] = value;
-  } else if (op == "unset"_s) {
-    diff[name] = cm::nullopt;
-  } else if (op == "string_append"_s) {
-    apply_diff(name, [&value](std::string& output) { output += value; });
-  } else if (op == "string_prepend"_s) {
-    apply_diff(name,
-               [&value](std::string& output) { output.insert(0, value); });
-  } else if (op == "path_list_append"_s) {
-    apply_diff(name, [&value, path_sep](std::string& output) {
-      if (!output.empty()) {
-        output += path_sep;
-      }
-      output += value;
-    });
-  } else if (op == "path_list_prepend"_s) {
-    apply_diff(name, [&value, path_sep](std::string& output) {
-      if (!output.empty()) {
-        output.insert(output.begin(), path_sep);
-      }
-      output.insert(0, value);
-    });
-  } else if (op == "cmake_list_append"_s) {
-    apply_diff(name, [&value](std::string& output) {
-      if (!output.empty()) {
-        output += ';';
-      }
-      output += value;
-    });
-  } else if (op == "cmake_list_prepend"_s) {
-    apply_diff(name, [&value](std::string& output) {
-      if (!output.empty()) {
-        output.insert(output.begin(), ';');
-      }
-      output.insert(0, value);
-    });
-  } else {
-    cmSystemTools::Error(cmStrCat(
-      "Error: Unrecognized environment manipulation argument: ", op, '\n'));
-    return false;
-  }
-
-  return true;
-}
-
-void cmSystemTools::EnvDiff::ApplyToCurrentEnv(std::ostringstream* measurement)
-{
-  for (auto const& env_apply : diff) {
-    if (env_apply.second) {
-      auto const env_update =
-        cmStrCat(env_apply.first, '=', *env_apply.second);
-      cmSystemTools::PutEnv(env_update);
-      if (measurement) {
-        *measurement << env_update << std::endl;
-      }
-    } else {
-      cmSystemTools::UnsetEnv(env_apply.first.c_str());
-      if (measurement) {
-        // Signify that this variable is being actively unset
-        *measurement << '#' << env_apply.first << "=\n";
-      }
-    }
-  }
 }
 
 cmSystemTools::SaveRestoreEnvironment::SaveRestoreEnvironment()
@@ -2273,16 +2148,53 @@ cmSystemTools::SaveRestoreEnvironment::~SaveRestoreEnvironment()
   for (std::string var : currentEnv) {
     std::string::size_type pos = var.find('=');
     if (pos != std::string::npos) {
-      var = var.substr(0, pos);
+      var.resize(pos);
     }
 
     cmSystemTools::UnsetEnv(var.c_str());
   }
 
   // Then put back each entry from the original environment:
-  cmSystemTools::AppendEnv(this->Env);
+  for (std::string const& var : this->Env) {
+    cmSystemTools::PutEnv(var);
+  }
 }
 #endif
+
+cmSystemTools::ScopedEnv::ScopedEnv(cm::string_view var)
+{
+  std::string::size_type pos = var.find('=');
+  if (pos != std::string::npos) {
+    this->Key = std::string{ var.substr(0, pos) };
+    this->Original = cmSystemTools::GetEnvVar(this->Key);
+
+    cm::string_view value = var.substr(pos + 1);
+
+    if (!this->Original && value.empty()) {
+      // nothing to do if the environment variable wasn't already set and the
+      // new value is also empty. clear the Key member so the destructor also
+      // does nothing.
+      this->Key.clear();
+    } else {
+      if (value.empty()) {
+        cmSystemTools::UnPutEnv(this->Key);
+      } else {
+        cmSystemTools::PutEnv(cmStrCat(this->Key, '=', value));
+      }
+    }
+  }
+}
+
+cmSystemTools::ScopedEnv::~ScopedEnv()
+{
+  if (!this->Key.empty()) {
+    if (this->Original) {
+      cmSystemTools::PutEnv(cmStrCat(this->Key, '=', *this->Original));
+    } else {
+      cmSystemTools::UnPutEnv(Key);
+    }
+  }
+}
 
 void cmSystemTools::EnableVSConsoleOutput()
 {
@@ -2324,12 +2236,11 @@ bool cmSystemTools::IsPathToMacOSSharedLibrary(std::string const& path)
           cmHasLiteralSuffix(path, ".dylib"));
 }
 
-bool cmSystemTools::CreateTar(std::string const& outFileName,
-                              std::vector<std::string> const& files,
-                              std::string const& workingDirectory,
-                              cmTarCompression compressType, bool verbose,
-                              std::string const& mtime,
-                              std::string const& format, int compressionLevel)
+bool cmSystemTools::CreateTar(
+  std::string const& arFileName, std::vector<std::string> const& files,
+  std::string const& workingDirectory, cmTarCompression compressType,
+  std::string const& encoding, bool verbose, std::string const& mtime,
+  std::string const& format, int compressionLevel, int numThreads)
 {
 #if !defined(CMAKE_BOOTSTRAP)
   cmWorkingDirectory workdir(cmSystemTools::GetLogicalWorkingDirectory());
@@ -2338,9 +2249,9 @@ bool cmSystemTools::CreateTar(std::string const& outFileName,
   }
 
   std::string const cwd = cmSystemTools::GetLogicalWorkingDirectory();
-  cmsys::ofstream fout(outFileName.c_str(), std::ios::out | std::ios::binary);
+  cmsys::ofstream fout(arFileName.c_str(), std::ios::out | std::ios::binary);
   if (!fout) {
-    std::string e = cmStrCat("Cannot open output file \"", outFileName,
+    std::string e = cmStrCat("Cannot open output file \"", arFileName,
                              "\": ", cmSystemTools::GetLastSystemError());
     cmSystemTools::Error(e);
     return false;
@@ -2359,13 +2270,29 @@ bool cmSystemTools::CreateTar(std::string const& outFileName,
     case TarCompressZstd:
       compress = cmArchiveWrite::CompressZstd;
       break;
+    case TarCompressLZMA:
+      compress = cmArchiveWrite::CompressLZMA;
+      break;
+    case TarCompressPPMd:
+      compress = cmArchiveWrite::CompressPPMd;
+      break;
+    case TarCompressAuto:
+      // Kept for backwards compatibility with pre-4.3 versions of CMake
+      if (format == "zip") {
+        compress = cmArchiveWrite::CompressGZip;
+      } else if (format == "7zip") {
+        compress = cmArchiveWrite::CompressLZMA;
+      } else {
+        compress = cmArchiveWrite::CompressNone;
+      }
+      break;
     case TarCompressNone:
       compress = cmArchiveWrite::CompressNone;
       break;
   }
 
-  cmArchiveWrite a(fout, compress, format.empty() ? "paxr" : format,
-                   compressionLevel);
+  cmArchiveWrite a(fout, compress, format.empty() ? "paxr" : format, encoding,
+                   compressionLevel, numThreads);
 
   if (!a.Open()) {
     cmSystemTools::Error(a.GetError());
@@ -2386,8 +2313,9 @@ bool cmSystemTools::CreateTar(std::string const& outFileName,
   }
   return tarCreatedSuccessfully;
 #else
-  (void)outFileName;
+  (void)arFileName;
   (void)files;
+  (void)encoding;
   (void)verbose;
   return false;
 #endif
@@ -2485,7 +2413,7 @@ void list_item_verbose(FILE* out, struct archive_entry* entry)
   }
   strftime(tmp, sizeof(tmp), fmt, localtime(&tim));
   fprintf(out, " %s ", tmp);
-  fprintf(out, "%s", cm_archive_entry_pathname(entry).c_str());
+  fprintf(out, "%s", cm_archive_entry_pathname(entry));
 
   /* Extra information for links. */
   if (archive_entry_hardlink(entry)) /* Hard link */
@@ -2508,6 +2436,9 @@ void ArchiveError(char const* m1, struct archive* a)
   cmSystemTools::Error(message);
 }
 
+// Return 'true' if the return value 'r' from a libarchive function indicates
+// success or a warning that can be ignored.  Return 'false' if it indicates an
+// error
 bool la_diagnostic(struct archive* ar, __LA_SSIZE_T r)
 {
   // See archive.h definition of ARCHIVE_OK for return values.
@@ -2517,6 +2448,12 @@ bool la_diagnostic(struct archive* ar, __LA_SSIZE_T r)
   }
 
   if (r >= ARCHIVE_WARN) {
+    if (archive_errno(ar) == ENOSPC) {
+      // If we fall through to the generic error handling, the error message
+      // will be "Write failed". Explicit handling for better diagnostics
+      std::cerr << "cmake -E tar: error: No space left on device\n";
+      return false;
+    }
     char const* warn = archive_error_string(ar);
     if (!warn) {
       warn = "unknown warning";
@@ -2557,7 +2494,7 @@ bool copy_data(struct archive* ar, struct archive* aw)
     }
     // See archive.h definition of ARCHIVE_OK for return values.
     __LA_SSIZE_T const w = archive_write_data_block(aw, buff, size, offset);
-    if (!la_diagnostic(ar, w)) {
+    if (!la_diagnostic(aw, w)) {
       return false;
     }
   }
@@ -2566,20 +2503,60 @@ bool copy_data(struct archive* ar, struct archive* aw)
 #  endif
 }
 
-bool extract_tar(std::string const& outFileName,
-                 std::vector<std::string> const& files, bool verbose,
+struct ArchiveReadDeleter
+{
+  void operator()(struct archive* a) const { archive_read_free(a); }
+};
+
+struct ArchiveWriteDeleter
+{
+  void operator()(struct archive* a) const { archive_write_free(a); }
+};
+
+struct ArchiveMatchDeleter
+{
+  void operator()(struct archive* a) const { archive_match_free(a); }
+};
+
+bool extract_tar(std::string const& arFileName,
+                 std::vector<std::string> const& files,
+                 std::string const& encoding, bool verbose,
                  cmSystemTools::cmTarExtractTimestamps extractTimestamps,
                  bool extract)
 {
-  cmLocaleRAII localeRAII;
-  static_cast<void>(localeRAII);
-  struct archive* a = archive_read_new();
-  struct archive* ext = archive_write_disk_new();
+  std::unique_ptr<struct archive, ArchiveReadDeleter> a_owner(
+    archive_read_new());
+  std::unique_ptr<struct archive, ArchiveWriteDeleter> ext_owner(
+    archive_write_disk_new());
+  struct archive* a = a_owner.get();
+  struct archive* ext = ext_owner.get();
+  if (extract) {
+    int flags =
+      ARCHIVE_EXTRACT_SECURE_NODOTDOT | ARCHIVE_EXTRACT_SECURE_NOABSOLUTEPATHS;
+    if (extractTimestamps == cmSystemTools::cmTarExtractTimestamps::Yes) {
+      flags |= ARCHIVE_EXTRACT_TIME;
+    }
+    if (archive_write_disk_set_options(ext, flags) != ARCHIVE_OK) {
+      ArchiveError("Problem with archive_write_disk_set_options(): ", ext);
+      return false;
+    }
+  }
   archive_read_support_filter_all(a);
   archive_read_support_format_all(a);
+
+  if (encoding != "OEM") {
+    if (archive_read_set_options(
+          a, cmStrCat("hdrcharset=", encoding).c_str()) != ARCHIVE_OK) {
+      cmSystemTools::Error(
+        cmStrCat("Cannot set archive encoding: ", encoding));
+      return false;
+    }
+  }
   struct archive_entry* entry;
 
-  struct archive* matching = archive_match_new();
+  std::unique_ptr<struct archive, ArchiveMatchDeleter> matching_owner(
+    archive_match_new());
+  struct archive* matching = matching_owner.get();
   if (!matching) {
     cmSystemTools::Error("Out of memory");
     return false;
@@ -2593,11 +2570,9 @@ bool extract_tar(std::string const& outFileName,
     }
   }
 
-  int r = cm_archive_read_open_file(a, outFileName.c_str(), 10240);
+  int r = cm_archive_read_open_filename(a, arFileName.c_str(), 10240);
   if (r) {
-    ArchiveError("Problem with archive_read_open_file(): ", a);
-    archive_write_free(ext);
-    archive_read_close(a);
+    ArchiveError("Problem with archive_read_open_filename(): ", a);
     return false;
   }
   for (;;) {
@@ -2626,17 +2601,10 @@ bool extract_tar(std::string const& outFileName,
       cmSystemTools::Stdout(cmStrCat(cm_archive_entry_pathname(entry), '\n'));
     }
     if (extract) {
-      if (extractTimestamps == cmSystemTools::cmTarExtractTimestamps::Yes) {
-        r = archive_write_disk_set_options(ext, ARCHIVE_EXTRACT_TIME);
-        if (r != ARCHIVE_OK) {
-          ArchiveError("Problem with archive_write_disk_set_options(): ", ext);
-          break;
-        }
-      }
-
       r = archive_write_header(ext, entry);
       if (r == ARCHIVE_OK) {
         if (!copy_data(a, ext)) {
+          r = ARCHIVE_FAILED;
           break;
         }
         r = archive_write_finish_entry(ext);
@@ -2654,8 +2622,8 @@ bool extract_tar(std::string const& outFileName,
 #  endif
       else {
         ArchiveError("Problem with archive_write_header(): ", ext);
-        cmSystemTools::Error("Current file: " +
-                             cm_archive_entry_pathname(entry));
+        cmSystemTools::Error(
+          cmStrCat("Current file:\n  ", cm_archive_entry_pathname(entry)));
         break;
       }
     }
@@ -2680,41 +2648,40 @@ bool extract_tar(std::string const& outFileName,
       return false;
     }
   }
-  archive_match_free(matching);
-  archive_write_free(ext);
-  archive_read_close(a);
-  archive_read_free(a);
   return r == ARCHIVE_EOF || r == ARCHIVE_OK;
 }
 }
 #endif
 
-bool cmSystemTools::ExtractTar(std::string const& outFileName,
+bool cmSystemTools::ExtractTar(std::string const& arFileName,
                                std::vector<std::string> const& files,
                                cmTarExtractTimestamps extractTimestamps,
-                               bool verbose)
+                               std::string const& encoding, bool verbose)
 {
 #if !defined(CMAKE_BOOTSTRAP)
-  return extract_tar(outFileName, files, verbose, extractTimestamps, true);
+  return extract_tar(arFileName, files, encoding, verbose, extractTimestamps,
+                     true);
 #else
-  (void)outFileName;
+  (void)arFileName;
   (void)files;
   (void)extractTimestamps;
+  (void)encoding;
   (void)verbose;
   return false;
 #endif
 }
 
-bool cmSystemTools::ListTar(std::string const& outFileName,
+bool cmSystemTools::ListTar(std::string const& arFileName,
                             std::vector<std::string> const& files,
-                            bool verbose)
+                            std::string const& encoding, bool verbose)
 {
 #if !defined(CMAKE_BOOTSTRAP)
-  return extract_tar(outFileName, files, verbose, cmTarExtractTimestamps::Yes,
-                     false);
+  return extract_tar(arFileName, files, encoding, verbose,
+                     cmTarExtractTimestamps::Yes, false);
 #else
-  (void)outFileName;
+  (void)arFileName;
   (void)files;
+  (void)encoding;
   (void)verbose;
   return false;
 #endif
@@ -2722,8 +2689,7 @@ bool cmSystemTools::ListTar(std::string const& outFileName,
 
 cmSystemTools::WaitForLineResult cmSystemTools::WaitForLine(
   uv_loop_t* loop, uv_stream_t* outPipe, uv_stream_t* errPipe,
-  std::string& line, cmDuration timeout, std::vector<char>& out,
-  std::vector<char>& err)
+  std::string& line, std::vector<char>& out, std::vector<char>& err)
 {
   line.clear();
   auto outiter = out.begin();
@@ -2793,21 +2759,7 @@ cmSystemTools::WaitForLineResult cmSystemTools::WaitForLine(
     ReadData errData;
     auto errHandle = startRead(errPipe, errData);
 
-    cm::uv_timer_ptr timer;
-    bool timedOut = false;
-    timer.init(*loop, &timedOut);
-    timer.start(
-      [](uv_timer_t* handle) {
-        auto* timedOutPtr = static_cast<bool*>(handle->data);
-        *timedOutPtr = true;
-      },
-      static_cast<uint64_t>(timeout.count() * 1000.0), 0);
-
     uv_run(loop, UV_RUN_ONCE);
-    if (timedOut) {
-      // Timeout has been exceeded.
-      return WaitForLineResult::Timeout;
-    }
     if (outData.Read) {
       processOutput.DecodeText(outData.Buffer.data(), outData.Buffer.size(),
                                strdata, 1);
@@ -2956,6 +2908,8 @@ std::string InitLogicalWorkingDirectory()
   return cwd;
 }
 
+bool cmSystemToolsCMakeInBuildTree = false;
+
 std::string cmSystemToolsLogicalWorkingDirectory =
   InitLogicalWorkingDirectory();
 
@@ -3080,6 +3034,7 @@ void FindCMakeResourcesInBuildTree(std::string const& exe_dir)
   if (fin && cmSystemTools::GetLineFromStream(fin, src_dir) &&
       cmSystemTools::FileIsDirectory(src_dir)) {
     cmSystemToolsCMakeRoot = src_dir;
+    cmSystemToolsCMakeInBuildTree = true;
   } else {
     dir = cmSystemTools::GetFilenamePath(dir);
     src_dir_txt = cmStrCat(dir, "/CMakeFiles/CMakeSourceDir.txt");
@@ -3087,6 +3042,7 @@ void FindCMakeResourcesInBuildTree(std::string const& exe_dir)
     if (fin2 && cmSystemTools::GetLineFromStream(fin2, src_dir) &&
         cmSystemTools::FileIsDirectory(src_dir)) {
       cmSystemToolsCMakeRoot = src_dir;
+      cmSystemToolsCMakeInBuildTree = true;
     }
   }
   if (!cmSystemToolsCMakeRoot.empty() && cmSystemToolsHTMLDoc.empty() &&
@@ -3104,6 +3060,7 @@ void cmSystemTools::FindCMakeResources(char const* argv0)
 #ifdef CMAKE_BOOTSTRAP
   // The bootstrap cmake knows its resource locations.
   cmSystemToolsCMakeRoot = CMAKE_BOOTSTRAP_SOURCE_DIR;
+  cmSystemToolsCMakeInBuildTree = true;
   cmSystemToolsCMakeCommand = exe;
   // The bootstrap cmake does not provide the other tools,
   // so use the directory where they are about to be built.
@@ -3185,6 +3142,11 @@ std::string const& cmSystemTools::GetCMClDepsCommand()
 std::string const& cmSystemTools::GetCMakeRoot()
 {
   return cmSystemToolsCMakeRoot;
+}
+
+bool cmSystemTools::GetCMakeInBuildTree()
+{
+  return cmSystemToolsCMakeInBuildTree;
 }
 
 std::string const& cmSystemTools::GetHTMLDoc()
@@ -3296,8 +3258,8 @@ bool cmSystemTools::GuessLibraryInstallName(std::string const& fullPath,
   return false;
 }
 
-static std::string::size_type cmSystemToolsFindRPath(
-  cm::string_view const& have, cm::string_view const& want)
+static std::string::size_type cmSystemToolsFindRPath(cm::string_view have,
+                                                     cm::string_view want)
 {
   std::string::size_type pos = 0;
   while (pos < have.size()) {
@@ -3819,7 +3781,7 @@ static size_t cm_strverscmp_find_first_difference_or_end(char const* lhs,
 static size_t cm_strverscmp_find_digits_begin(char const* s, size_t i)
 {
   /* Step back until we are not preceded by a digit.  */
-  while (i > 0 && isdigit(s[i - 1])) {
+  while (i > 0 && cmsysString_isdigit(s[i - 1])) {
     --i;
   }
   return i;
@@ -3828,7 +3790,7 @@ static size_t cm_strverscmp_find_digits_begin(char const* s, size_t i)
 static size_t cm_strverscmp_find_digits_end(char const* s, size_t i)
 {
   /* Step forward over digits.  */
-  while (isdigit(s[i])) {
+  while (cmsysString_isdigit(s[i])) {
     ++i;
   }
   return i;
@@ -3838,7 +3800,7 @@ static size_t cm_strverscmp_count_leading_zeros(char const* s, size_t b)
 {
   size_t i = b;
   /* Step forward over zeros that are followed by another digit.  */
-  while (s[i] == '0' && isdigit(s[i + 1])) {
+  while (s[i] == '0' && cmsysString_isdigit(s[i + 1])) {
     ++i;
   }
   return i - b;
@@ -3850,7 +3812,8 @@ static int cm_strverscmp(char const* lhs, char const* rhs)
   if (lhs[i] != rhs[i]) {
     /* The strings differ starting at 'i'.  Check for a digit sequence.  */
     size_t const b = cm_strverscmp_find_digits_begin(lhs, i);
-    if (b != i || (isdigit(lhs[i]) && isdigit(rhs[i]))) {
+    if (b != i ||
+        (cmsysString_isdigit(lhs[i]) && cmsysString_isdigit(rhs[i]))) {
       /* A digit sequence starts at 'b', preceding or at 'i'.  */
 
       /* Look for leading zeros, implying a leading decimal point.  */
@@ -4133,21 +4096,21 @@ bool cmSystemTools::CheckRPath(std::string const& file,
   return newRPath.empty();
 }
 
-bool cmSystemTools::RepeatedRemoveDirectory(std::string const& dir)
+cmsys::Status cmSystemTools::RepeatedRemoveDirectory(std::string const& dir)
 {
 #ifdef _WIN32
   // Windows sometimes locks files temporarily so try a few times.
   WindowsFileRetry retry = cmSystemTools::GetWindowsFileRetry();
 
-  for (unsigned int i = 0; i < retry.Count; ++i) {
-    if (cmSystemTools::RemoveADirectory(dir)) {
-      return true;
-    }
+  cmsys::Status status;
+  unsigned int tries = 0;
+  while (!(status = cmSystemTools::RemoveADirectory(dir)) &&
+         ++tries < retry.Count) {
     cmSystemTools::Delay(retry.Delay);
   }
-  return false;
+  return status;
 #else
-  return static_cast<bool>(cmSystemTools::RemoveADirectory(dir));
+  return cmSystemTools::RemoveADirectory(dir);
 #endif
 }
 
@@ -4324,4 +4287,30 @@ char cmSystemTools::GetSystemPathlistSeparator()
 #else
   return ':';
 #endif
+}
+
+cm::string_view cmSystemTools::GetFilenameNameView(cm::string_view filename)
+{
+// implementation mostly taken from cmsys::SystemTools
+#if defined(_WIN32) || defined(KWSYS_SYSTEMTOOLS_SUPPORT_WINDOWS_SLASHES)
+  cm::static_string_view separators = "/\\"_s;
+#else
+  char separators = '/';
+#endif
+  std::string::size_type slash_pos = filename.find_last_of(separators);
+  if (slash_pos == std::string::npos) {
+    return filename;
+  }
+  return filename.substr(slash_pos + 1);
+}
+
+cm::string_view cmSystemTools::GetFilenameLastExtensionView(
+  cm::string_view filename)
+{
+  cm::string_view name = cmSystemTools::GetFilenameNameView(filename);
+  cm::string_view::size_type dot_pos = name.rfind('.');
+  if (dot_pos == std::string::npos) {
+    return cm::string_view();
+  }
+  return name.substr(dot_pos);
 }

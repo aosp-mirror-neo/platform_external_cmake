@@ -2,6 +2,8 @@
    file LICENSE.rst or https://cmake.org/licensing for details.  */
 #include "cmPlistParser.h"
 
+#include <vector>
+
 #include <cm3p/json/reader.h>
 #include <cm3p/json/value.h>
 
@@ -25,7 +27,7 @@ cm::optional<Json::Value> cmParsePlist(std::string const& filename)
 
   Json::Reader reader;
   Json::Value value;
-  cmUVPipeIStream outputStream(chain.GetLoop(), chain.OutputStream());
+  cmUVIStream outputStream(chain.OutputStream());
   if (!reader.parse(outputStream, value)) {
     return cm::nullopt;
   }

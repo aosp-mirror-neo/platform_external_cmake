@@ -29,6 +29,24 @@ enum SnapshotType
   VariableScopeType
 };
 
+enum SnapshotUnwindType
+{
+  NO_UNWIND,
+  CAN_UNWIND
+};
+
+enum SnapshotUnwindState
+{
+  NOT_UNWINDING,
+  UNWINDING
+};
+
+enum class CommandType
+{
+  Macro,
+  Function
+};
+
 // There are multiple overlapping ranges represented here. Be aware that adding
 // a value to this enumeration may cause failures in numerous places which
 // assume details about the ordering.
@@ -76,6 +94,12 @@ enum ArtifactType
 {
   RuntimeBinaryArtifact,
   ImportLibraryArtifact
+};
+
+enum class IntermediateDirKind
+{
+  ObjectFiles,
+  QtAutogenMetadata,
 };
 }
 

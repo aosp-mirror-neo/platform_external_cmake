@@ -72,6 +72,17 @@ function(CMAKE_DETERMINE_COMPILER_ID lang flagvar src)
     endforeach()
   endif()
 
+  # Check if there is any vendor specific LLVMFlang
+  if(lang STREQUAL "Fortran" AND CMAKE_${lang}_COMPILER_ID STREQUAL "LLVMFlang")
+    set(_orig_compiler_id "${CMAKE_${lang}_COMPILER_ID}")
+    foreach(userflags "${CMAKE_${lang}_COMPILER_ID_FLAGS_LIST}" "")
+      CMAKE_DETERMINE_COMPILER_ID_VENDOR(${lang} "${userflags}")
+      if(NOT CMAKE_${lang}_COMPILER_ID STREQUAL _orig_compiler_id)
+        break()
+      endif()
+    endforeach()
+  endif()
+
   # Check if compiler id detection gave us the compiler tool.
   if(CMAKE_${lang}_COMPILER_ID_TOOL)
     set(CMAKE_${lang}_COMPILER "${CMAKE_${lang}_COMPILER_ID_TOOL}")
@@ -237,12 +248,28 @@ function(CMAKE_DETERMINE_COMPILER_ID lang flagvar src)
     endif()
   endif()
 
+  # The IBM LLVM Flang compiler version is extracted from --version output
+  if(CMAKE_${lang}_COMPILER_ID STREQUAL "IBMFlang")
+    execute_process(
+      COMMAND "${CMAKE_${lang}_COMPILER}" --version
+      OUTPUT_VARIABLE output
+      ERROR_VARIABLE output
+      RESULT_VARIABLE result
+      TIMEOUT 10
+    )
+    if(result EQUAL 0)
+      if(output MATCHES [[version ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)]])
+        set(CMAKE_${lang}_COMPILER_VERSION "${CMAKE_MATCH_1}")
+      endif()
+    endif()
+  endif()
+
   # if the format is unknown after all files have been checked, put "Unknown" in the cache
   if(NOT CMAKE_EXECUTABLE_FORMAT)
     set(CMAKE_EXECUTABLE_FORMAT "Unknown" CACHE INTERNAL "Executable file format")
   endif()
 
-  if((CMAKE_GENERATOR MATCHES "^Ninja"
+  if((CMAKE_GENERATOR MATCHES "^Ninja|FASTBuild"
         OR ((NOT DEFINED CMAKE_DEPENDS_USE_COMPILER OR CMAKE_DEPENDS_USE_COMPILER)
           AND CMAKE_GENERATOR MATCHES "Makefiles|WMake"))
       AND MSVC_${lang}_ARCHITECTURE_ID)
@@ -254,6 +281,12 @@ function(CMAKE_DETERMINE_COMPILER_ID lang flagvar src)
     endforeach()
   else()
     set(CMAKE_${lang}_CL_SHOWINCLUDES_PREFIX "")
+  endif()
+
+  if(CMAKE_GENERATOR MATCHES "^FASTBuild"
+      AND CMAKE_${lang}_COMPILER_ID STREQUAL "MSVC")
+    cmake_determine_msvc_i18n_dir(${lang})
+    set(CMAKE_${lang}_MSVC_I18N_DIR ${CMAKE_${lang}_MSVC_I18N_DIR} PARENT_SCOPE)
   endif()
 
   if(CMAKE_EFFECTIVE_SYSTEM_NAME STREQUAL "Apple" AND CMAKE_${lang}_COMPILER_ID MATCHES "Clang$")
@@ -315,6 +348,12 @@ function(CMAKE_DETERMINE_COMPILER_ID lang flagvar src)
         endif()
       endif()
       set(_variant " with ${CMAKE_${lang}_COMPILER_FRONTEND_VARIANT}-like command-line")
+    else()
+      set(CMAKE_${lang}_COMPILER_FRONTEND_VARIANT "GNU")
+    endif()
+  elseif("x${CMAKE_${lang}_COMPILER_ID}" STREQUAL "xIntel")
+    if(CMAKE_HOST_WIN32)
+      set(CMAKE_${lang}_COMPILER_FRONTEND_VARIANT "MSVC")
     else()
       set(CMAKE_${lang}_COMPILER_FRONTEND_VARIANT "GNU")
     endif()
@@ -459,7 +498,7 @@ include(CMakeCompilerIdDetection)
 #-----------------------------------------------------------------------------
 # Function to write the compiler id source file.
 function(CMAKE_DETERMINE_COMPILER_ID_WRITE lang src)
-  find_file(src_in ${src}.in PATHS ${CMAKE_ROOT}/Modules ${CMAKE_MODULE_PATH} NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+  find_file(src_in ${src}.in NO_CACHE PATHS ${CMAKE_ROOT}/Modules ${CMAKE_MODULE_PATH} NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
   file(READ ${src_in} ID_CONTENT_IN)
 
   compiler_id_detection(CMAKE_${lang}_COMPILER_ID_CONTENT ${lang}
@@ -484,7 +523,6 @@ function(CMAKE_DETERMINE_COMPILER_ID_WRITE lang src)
     )
   endif()
 
-  unset(src_in CACHE)
   string(CONFIGURE "${ID_CONTENT_IN}" ID_CONTENT_OUT @ONLY)
   file(WRITE ${CMAKE_${lang}_COMPILER_ID_DIR}/${src} "${ID_CONTENT_OUT}")
 endfunction()
@@ -604,7 +642,7 @@ Id flags: ${testflags} ${CMAKE_${lang}_COMPILER_ID_FLAGS_ALWAYS}
       set(id_api_level "<AndroidAPILevel>android-${CMAKE_SYSTEM_VERSION}</AndroidAPILevel>")
       if(CMAKE_GENERATOR MATCHES "Visual Studio 14")
         set(id_system_version "<ApplicationTypeRevision>2.0</ApplicationTypeRevision>")
-      elseif(CMAKE_GENERATOR MATCHES "Visual Studio 1[567]")
+      elseif(CMAKE_GENERATOR MATCHES "Visual Studio 1[5678]")
         set(id_system_version "<ApplicationTypeRevision>3.0</ApplicationTypeRevision>")
       else()
         set(id_system_version "")
@@ -1339,4 +1377,41 @@ function(CMAKE_DETERMINE_MSVC_SHOWINCLUDES_PREFIX lang userflags)
     set(CMAKE_${lang}_CL_SHOWINCLUDES_PREFIX "" PARENT_SCOPE)
   endif()
   message(CONFIGURE_LOG "Detecting ${lang} compiler /showIncludes prefix:\n${msg}\n")
+endfunction()
+
+function(CMAKE_DETERMINE_MSVC_I18N_DIR lang)
+  # The FASTBuild generator needs the full path to clui.dll:
+  cmake_path(GET CMAKE_${lang}_COMPILER PARENT_PATH cldir)
+
+  # if the VSLANG env.var is set, prefer that.
+  # If that doesn't exist, try 1033, the US version.
+  # Otherwise, search for any clui.dll, and use the first one that is found.
+  if(DEFINED ENV{VSLANG})
+    if(EXISTS "${cldir}/$ENV{VSLANG}/clui.dll")
+      set(MSVC_I18N_DIR "$ENV{VSLANG}")
+    else()
+      message(WARNING "The environment variable VSLANG is set to $ENV{VSLANG}, but could not find ${cldir}/$ENV{VSLANG}/clui.dll")
+    endif()
+  endif()
+
+  if (NOT MSVC_I18N_DIR)
+    if(EXISTS "${cldir}/1033/clui.dll")
+      set(MSVC_I18N_DIR "1033")
+    endif()
+  endif()
+
+  if(NOT MSVC_I18N_DIR)
+    file(GLOB_RECURSE cluis "${cldir}/*/clui.dll")
+    list(GET cluis 0 firstClui)
+    if (firstClui)
+      cmake_path(GET firstClui PARENT_PATH cluiParentPath)
+      cmake_path(GET cluiParentPath FILENAME MSVC_I18N_DIR)
+    endif()
+  endif()
+
+  if(MSVC_I18N_DIR)
+    set(CMAKE_${lang}_MSVC_I18N_DIR ${MSVC_I18N_DIR} PARENT_SCOPE )
+  else()
+    message(FATAL_ERROR "Could not find clui.dll !")
+  endif()
 endfunction()

@@ -38,6 +38,7 @@ public:
   cmUVProcessChainBuilder& SetExternalStream(Stream stdio, int fd);
   cmUVProcessChainBuilder& SetExternalStream(Stream stdio, FILE* stream);
   cmUVProcessChainBuilder& SetWorkingDirectory(std::string dir);
+  cmUVProcessChainBuilder& SetEnvironment(std::vector<std::string> env);
   cmUVProcessChainBuilder& SetDetached();
 
   uv_loop_t* GetLoop() const;
@@ -68,6 +69,7 @@ private:
   std::array<StdioConfiguration, 3> Stdio;
   std::vector<ProcessConfiguration> Processes;
   std::string WorkingDirectory;
+  std::vector<std::string> Environment;
   bool MergedBuiltinStreams = false;
   bool Detached = false;
   uv_loop_t* Loop = nullptr;
@@ -108,14 +110,18 @@ public:
   uv_loop_t& GetLoop();
 
   // FIXME: Add stdin support
-  int OutputStream();
-  int ErrorStream();
+  uv_stream_t* OutputStream();
+  uv_stream_t* ErrorStream();
 
   bool Valid() const;
   bool Wait(uint64_t milliseconds = 0);
   std::vector<Status const*> GetStatus() const;
   Status const& GetStatus(std::size_t index) const;
   bool Finished() const;
+
+  /** Terminate any remaining child processes.
+      Call this only after exiting the event loop, and at most once.  */
+  void Terminate();
 
 private:
   friend class cmUVProcessChainBuilder;

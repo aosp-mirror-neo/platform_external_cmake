@@ -2,22 +2,22 @@
 
 set -e
 
-readonly version="3.31.5"
+readonly version="4.3.2"
 
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64)
         shatool="sha256sum"
-        sha256sum="2984e70515ff60c5e4a41922b5d715a8168a696a89721e3b114e36f453244f72"
+        sha256sum="791ae3604841ca03cb3889a3ad89165346e4b180ae3448efd4b0caa9ef46d245"
         platform="linux-x86_64"
         ;;
     Linux-aarch64)
         shatool="sha256sum"
-        sha256sum="eb92af175ea91e3706ff62484088c3a3774ef3e1a8c399111785dd5f47010164"
+        sha256sum="377079ab739f5765176f427609d9a2015b756ea20d5cba908d279c3731a2f481"
         platform="linux-aarch64"
         ;;
     Darwin-*)
         shatool="shasum -a 256"
-        sha256sum="cc8e3d9bef7eee70db52601a5ed60d221436a8def18388effdab0e7d0866f50d"
+        sha256sum="808ab43a0db04c8eec9ed7db12b90d7be1c8e2e75f4a060724d604a2043ccaf7"
         platform="macos-universal"
         ;;
     *)

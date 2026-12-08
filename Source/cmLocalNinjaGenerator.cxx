@@ -19,15 +19,16 @@
 #include "cmCryptoHash.h"
 #include "cmCustomCommand.h"
 #include "cmCustomCommandGenerator.h"
+#include "cmDiagnostics.h"
 #include "cmGeneratedFileStream.h"
 #include "cmGeneratorExpression.h"
 #include "cmGeneratorTarget.h"
 #include "cmGlobalGenerator.h"
 #include "cmGlobalNinjaGenerator.h"
 #include "cmList.h"
+#include "cmListFileCache.h"
 #include "cmLocalGenerator.h"
 #include "cmMakefile.h"
-#include "cmMessageType.h"
 #include "cmNinjaTargetGenerator.h"
 #include "cmNinjaTypes.h"
 #include "cmPolicies.h"
@@ -161,6 +162,16 @@ void cmLocalNinjaGenerator::Generate()
     this->WriteCustomCommandBuildStatements(config);
     this->AdditionalCleanFiles(config);
   }
+}
+
+std::string cmLocalNinjaGenerator::GetObjectOutputRoot(
+  cmStateEnums::IntermediateDirKind kind) const
+{
+  if (this->UseShortObjectNames(kind)) {
+    return cmStrCat(this->GetBinaryDirectory(), '/',
+                    this->GetGlobalGenerator()->GetShortBinaryOutputDir());
+  }
+  return cmStrCat(this->GetCurrentBinaryDirectory(), "/CMakeFiles");
 }
 
 // Non-virtual public methods.
@@ -403,7 +414,8 @@ void cmLocalNinjaGenerator::AppendCustomCommandDeps(
 {
   for (std::string const& i : ccg.GetDepends()) {
     std::string dep;
-    if (this->GetRealDependency(i, config, dep)) {
+    if (this->GetRealDependency(i, config, dep,
+                                ccg.GetCC().GetCMP0212Status())) {
       ninjaDeps.push_back(
         this->GetGlobalNinjaGenerator()->ConvertToNinjaPath(dep));
     }
@@ -478,7 +490,7 @@ bool RuleNeedsCMD(std::string const& cmd)
   auto it = std::find_if(args.cbegin(), args.cend(),
                          [](std::string const& arg) -> bool {
                            // FIXME: Detect more windows shell operators.
-                           return cmHasLiteralPrefix(arg, ">");
+                           return cmHasPrefix(arg, '>');
                          });
   return it != args.cend();
 }
@@ -701,8 +713,8 @@ void cmLocalNinjaGenerator::WriteCustomCommandBuildStatement(
                   this->GetBinaryDirectory() ||
                 this->Makefile->PolicyOptionalWarningEnabled(
                   "CMAKE_POLICY_WARNING_CMP0116")) {
-              this->GetCMakeInstance()->IssueMessage(
-                MessageType::AUTHOR_WARNING,
+              this->GetCMakeInstance()->IssueDiagnostic(
+                cmDiagnostics::CMD_POLICY,
                 cmPolicies::GetPolicyWarning(cmPolicies::CMP0116),
                 cc->GetBacktrace());
             }
@@ -902,6 +914,8 @@ std::string cmLocalNinjaGenerator::MakeCustomLauncher(
   }
   vars.Output = output.c_str();
   vars.Role = ccg.GetCC().GetRole().c_str();
+  vars.CMTargetName = ccg.GetCC().GetTarget().c_str();
+  vars.Config = ccg.GetOutputConfig().c_str();
 
   auto rulePlaceholderExpander = this->CreateRulePlaceholderExpander();
 

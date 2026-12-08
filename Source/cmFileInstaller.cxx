@@ -6,6 +6,7 @@
 #include <map>
 #include <sstream>
 #include <utility>
+#include <vector>
 
 #include <cm/string_view>
 #include <cmext/string_view>
@@ -454,7 +455,7 @@ bool cmFileInstaller::HandleInstallDestination()
     }
     if (!cmSystemTools::FileIsDirectory(destination)) {
       std::string errstring =
-        "INSTALL destination: " + destination + " is not a directory.";
+        cmStrCat("INSTALL destination: ", destination, " is not a directory.");
       this->Status.SetError(errstring);
       return false;
     }

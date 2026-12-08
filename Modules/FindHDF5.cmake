@@ -10,7 +10,7 @@ self-describing array data:
 
 .. code-block:: cmake
 
-  find_package(HDF5 [<version>] ... [COMPONENTS <components>...] ...)
+  find_package(HDF5 [<version>] [COMPONENTS <components>...] [...])
 
 If the HDF5 library is built using its CMake-based build system, it will as
 of HDF5 version 1.8.15 provide its own CMake Package Configuration file
@@ -71,8 +71,9 @@ This module provides the following :ref:`Imported Targets`:
 ``HDF5::HDF5``
   .. versionadded:: 3.19
 
-  Target encapsulating the usage requirements for all found HDF5 libraries
-  (``HDF5_LIBRARIES``), available if HDF5 and all required components are found.
+  Target encapsulating the usage requirements for all found HDF5 binding
+  libraries (``HDF5_LIBRARIES``), available if HDF5 and all required components
+  are found.
 
 ``hdf5::hdf5``
   .. versionadded:: 3.19
@@ -126,7 +127,7 @@ Result Variables
 This module defines the following variables:
 
 ``HDF5_FOUND``
-  Boolean indicating whether (the requested version of) HDF5 is found.
+  Boolean indicating whether (the requested version of) HDF5 was found.
 
 ``HDF5_VERSION``
   .. versionadded:: 3.3
@@ -682,7 +683,16 @@ if(NOT HDF5_FOUND AND NOT HDF5_NO_FIND_PACKAGE_CONFIG_FILE)
         if(HDF5_FIND_DEBUG)
             message(STATUS "Found HDF5 at ${HDF5_DIR} via NO_MODULE. Now trying to extract locations etc.")
         endif()
-        set(HDF5_IS_PARALLEL ${HDF5_ENABLE_PARALLEL})
+        # Extract information from imported targets
+        if (DEFINED HDF5_ENABLE_PARALLEL)
+          # Versions of <2.0.0 use `HDF5_ENABLE_PARALLEL`
+          set(HDF5_IS_PARALLEL ${HDF5_ENABLE_PARALLEL})
+        elseif(DEFINED HDF5_PROVIDES_PARALLEL)
+          # Versions of >=2.0.0 use `HDF5_PROVIDES_PARALLEL`
+          set(HDF5_IS_PARALLEL ${HDF5_PROVIDES_PARALLEL})
+        else()
+          set(HDF5_IS_PARALLEL NONE)
+        endif()
         set(HDF5_INCLUDE_DIRS ${HDF5_INCLUDE_DIR})
         set(HDF5_LIBRARIES)
         if (NOT TARGET hdf5 AND NOT TARGET hdf5-static AND NOT TARGET hdf5-shared)

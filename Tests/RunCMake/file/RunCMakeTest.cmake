@@ -1,9 +1,5 @@
 include(RunCMake)
 
-run_cmake(CREATE_LINK)
-run_cmake(CREATE_LINK-COPY_ON_ERROR)
-run_cmake(CREATE_LINK-noarg)
-run_cmake(CREATE_LINK-noexist)
 run_cmake(TOUCH)
 run_cmake(TOUCH-error-in-source-directory)
 run_cmake(TOUCH-error-missing-directory)
@@ -34,6 +30,8 @@ run_cmake(LOCK-error-no-timeout)
 run_cmake(LOCK-error-timeout)
 run_cmake(LOCK-error-unknown-option)
 run_cmake(LOCK-lowercase)
+run_cmake(LOCK-script)
+run_cmake(LOCK-include)
 run_cmake(READ_ELF)
 run_cmake(GLOB)
 run_cmake(GLOB_RECURSE)
@@ -66,6 +64,7 @@ run_cmake_script(RENAME-file-replace)
 run_cmake_script(RENAME-file-to-file)
 run_cmake_script(RENAME-file-to-dir-capture)
 run_cmake_script(RENAME-file-to-dir-fail)
+run_cmake_script(RENAME-file-NO_REPLACE-not-exists)
 run_cmake_script(RENAME-file-NO_REPLACE-capture)
 run_cmake_script(RENAME-file-NO_REPLACE-fail)
 run_cmake_script(RENAME-arg-missing)
@@ -87,17 +86,46 @@ run_cmake_command(GLOB-error-CONFIGURE_DEPENDS-SCRIPT_MODE ${CMAKE_COMMAND} -P
 if(NOT WIN32
     AND NOT MSYS # FIXME: This works on CYGWIN but not on MSYS
     )
-  run_cmake(CREATE_LINK-SYMBOLIC)
-  run_cmake(CREATE_LINK-SYMBOLIC-noexist)
   run_cmake(GLOB_RECURSE-cyclic-recursion)
   run_cmake(INSTALL-SYMLINK)
-  run_cmake(READ_SYMLINK)
-  run_cmake(READ_SYMLINK-noexist)
-  run_cmake(READ_SYMLINK-notsymlink)
   if(NOT CYGWIN)
     run_cmake(INSTALL-FOLLOW_SYMLINK_CHAIN)
   endif()
+  # Test that file(LOCK) doesn't truncate symlink targets (CVE regression test)
+  run_cmake(LOCK-symlink-no-truncate)
 endif()
+
+# Try creating symbolic links to read below.
+# If this fails on the current filesystem, we'll skip those tests.
+block(PROPAGATE READ_SYMLINK-link-rel READ_SYMLINK-link-abs)
+  set(READ_SYMLINK-dest-rel "READ_SYMLINK-target.txt")
+  set(READ_SYMLINK-dest-abs "${RunCMake_BINARY_DIR}/${READ_SYMLINK-dest-rel}")
+  file(WRITE "${READ_SYMLINK-dest-abs}" "")
+  foreach(link IN ITEMS rel abs)
+    set(READ_SYMLINK-link-${link} "${RunCMake_BINARY_DIR}/READ_SYMLINK-link-${link}.sym")
+    file(REMOVE "${READ_SYMLINK-link-${link}}")
+    execute_process(
+      COMMAND ${CMAKE_COMMAND} -E create_symlink "${READ_SYMLINK-dest-${link}}" "${READ_SYMLINK-link-${link}}"
+      OUTPUT_VARIABLE create_symlink_stdout
+      ERROR_VARIABLE create_symlink_stderr
+      RESULT_VARIABLE create_symlink_result
+    )
+    if(NOT create_symlink_result EQUAL 0 OR NOT EXISTS "${READ_SYMLINK-link-${link}}")
+      set(READ_SYMLINK-link-${link} "")
+    endif()
+  endforeach()
+endblock()
+
+if(READ_SYMLINK-link-rel)
+  run_cmake_script(READ_SYMLINK-rel "-Dlink=${READ_SYMLINK-link-rel}")
+endif()
+if(READ_SYMLINK-link-abs)
+  run_cmake_script(READ_SYMLINK-abs "-Dlink=${READ_SYMLINK-link-abs}")
+endif()
+run_cmake_script(READ_SYMLINK-noexist)
+run_cmake_script(READ_SYMLINK-noexist-capture)
+run_cmake_script(READ_SYMLINK-notsymlink)
+run_cmake_script(READ_SYMLINK-notsymlink-capture)
 
 run_cmake(REAL_PATH-non-existing)
 run_cmake(REAL_PATH-existing)
@@ -144,6 +172,10 @@ else()
 
   file(REMOVE_RECURSE "${RunCMake_TEST_BINARY_DIR}")
   file(MAKE_DIRECTORY "${RunCMake_TEST_BINARY_DIR}/test")
+  if(NOT CMAKE_HOST_SYSTEM_NAME MATCHES "Windows|CYGWIN|MSYS")
+    # Test literal quotes in matched file names.
+    file(WRITE "${RunCMake_TEST_BINARY_DIR}/test/\".txt" "")
+  endif()
   set(tf_1  "${RunCMake_TEST_BINARY_DIR}/test/1.txt")
   file(WRITE "${tf_1}" "1")
 

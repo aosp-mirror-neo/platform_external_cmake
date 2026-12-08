@@ -1,6 +1,10 @@
 {
   "callbacks" : [],
   "hooks" : [],
-  "queries" : [],
-  "version": 1
+  "options" : [],
+  "version" :
+  {
+    "major" : 1,
+    "minor" : 0
+  }
 }

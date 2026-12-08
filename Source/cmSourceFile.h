@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include <cm/string_view>
+
 #include "cmCustomCommand.h"
 #include "cmListFileCache.h"
 #include "cmPropertyMap.h"
@@ -39,6 +41,36 @@ public:
    */
   cmCustomCommand* GetCustomCommand() const;
   void SetCustomCommand(std::unique_ptr<cmCustomCommand> cc);
+
+  enum class SpecialSourceType
+  {
+    // Sources for user-provided sources.
+    User,
+    // Source files for object files.
+    Object,
+    // Sources representing `CMakeLists.txt` files.
+    CMakeLists,
+    // Xcode `Info.plist` files for bundle targets.
+    BundleInfoPlist,
+    // Xcode source to force a link to occur with an appropriate language.
+    XcodeForceLinkerSource,
+    // Xcode `
+    XcodeXCConfigFile,
+    // Header set verification files.
+    HeaderSetVerificationSource,
+    // PCH files.
+    PchHeader,
+    PchSource,
+    PchPdbReuseSource,
+    // Unity sources.
+    UnitySource,
+    // Qt support sources.
+    QtWrapCppSource,
+    QtAutogenSource,
+  };
+  void SetSpecialSourceType(SpecialSourceType type);
+  bool IsPchHeader() const;
+  bool IsPchSource() const;
 
   //! Set/Get a property of this source file
   void SetProperty(std::string const& prop, cmValue value);
@@ -152,6 +184,8 @@ public:
   void SetObjectLibrary(std::string const& objlib);
   std::string GetObjectLibrary() const;
 
+  cmValue GetRustEmitProperty() const;
+
 private:
   cmSourceFileLocation Location;
   cmPropertyMap Properties;
@@ -166,10 +200,11 @@ private:
   std::vector<BT<std::string>> IncludeDirectories;
   bool FindFullPathFailed = false;
   bool IsGenerated = false;
+  SpecialSourceType SpecialSource = SpecialSourceType::User;
 
   bool FindFullPath(std::string* error, std::string* cmp0115Warning);
   void CheckExtension();
-  void CheckLanguage(std::string const& ext);
+  void CheckLanguage(cm::string_view ext);
 
   static std::string const propLANGUAGE;
   static std::string const propLOCATION;

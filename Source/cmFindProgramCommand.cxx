@@ -6,10 +6,10 @@
 #include <string>
 
 #include <cm/memory>
+#include <cmext/string_view>
 
 #include "cmFindCommon.h"
 #include "cmMakefile.h"
-#include "cmMessageType.h"
 #include "cmPolicies.h"
 #include "cmStateTypes.h"
 #include "cmStringAlgorithms.h"
@@ -143,27 +143,17 @@ struct cmFindProgramHelper
       return isExeNew;
     }
     if (isExeNew) {
-      this->Makefile->IssueMessage(
-        MessageType::AUTHOR_WARNING,
-        cmStrCat(cmPolicies::GetPolicyWarning(cmPolicies::CMP0109),
-                 "\n"
-                 "The file\n"
-                 "  ",
-                 file,
-                 "\n"
-                 "is executable but not readable.  "
-                 "CMake is ignoring it for compatibility."));
+      this->Makefile->IssuePolicyWarning(
+        cmPolicies::CMP0109, {},
+        cmStrCat("The file\n  "_s, file,
+                 "\nis executable but not readable.  "
+                 "CMake is ignoring it for compatibility."_s));
     } else {
-      this->Makefile->IssueMessage(
-        MessageType::AUTHOR_WARNING,
-        cmStrCat(cmPolicies::GetPolicyWarning(cmPolicies::CMP0109),
-                 "\n"
-                 "The file\n"
-                 "  ",
-                 file,
-                 "\n"
-                 "is readable but not executable.  "
-                 "CMake is using it for compatibility."));
+      this->Makefile->IssuePolicyWarning(
+        cmPolicies::CMP0109, {},
+        cmStrCat("The file\n  "_s, file,
+                 "\nis readable but not executable.  "
+                 "CMake is using it for compatibility."_s));
     }
     return isExeOld;
   }
@@ -322,7 +312,7 @@ std::string cmFindProgramCommand::GetBundleExecutable(
     kCFAllocatorDefault, bundlePath.c_str(), kCFStringEncodingUTF8);
 
   // Make a CFURLRef from the CFString representation of the
-  // bundle’s path.
+  // bundle's path.
   CFURLRef bundleURL = CFURLCreateWithFileSystemPath(
     kCFAllocatorDefault, bundlePathCFS, kCFURLPOSIXPathStyle, true);
 
@@ -338,8 +328,8 @@ std::string cmFindProgramCommand::GetBundleExecutable(
 
     if (CFURLGetFileSystemRepresentation(executableURL, false, buffer,
                                          MAX_OSX_PATH_SIZE)) {
-      executable = bundlePath + "/Contents/MacOS/" +
-        std::string(reinterpret_cast<char*>(buffer));
+      executable = cmStrCat(bundlePath, "/Contents/MacOS/",
+                            reinterpret_cast<char const*>(buffer));
     }
     // Only release CFURLRef if it's not null
     CFRelease(executableURL);

@@ -4,6 +4,7 @@
 
 #include "cmConfigure.h" // IWYU pragma: keep
 
+#include <cstddef>
 #include <iosfwd>
 #include <memory>
 #include <set>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include <cm/optional>
+#include <cm/string_view>
 
 #include "cmAlgorithms.h"
 #include "cmListFileCache.h"
@@ -21,9 +23,16 @@
 #include "cmTargetLinkLibraryType.h"
 #include "cmValue.h"
 
+namespace cm {
+namespace FileSetMetadata {
+enum class Visibility;
+}
+}
+
 class cmCustomCommand;
 class cmFileSet;
 class cmFindPackageStack;
+class cmGeneratorTarget;
 class cmGlobalGenerator;
 class cmInstallTargetGenerator;
 class cmMakefile;
@@ -31,8 +40,6 @@ class cmPropertyMap;
 class cmSourceFile;
 class cmTargetExport;
 class cmTargetInternals;
-
-enum class cmFileSetVisibility;
 
 /** \class cmTarget
  * \brief Represent a library or executable target loaded from a makefile.
@@ -49,6 +56,12 @@ public:
     Imported,
     ImportedGlobally,
     Foreign,
+  };
+
+  enum class Origin
+  {
+    Cps,
+    Unknown,
   };
 
   enum class PerConfig
@@ -69,6 +82,12 @@ public:
 
   //! Return the type of target.
   cmStateEnums::TargetType GetType() const;
+
+  //! Set the origin of the target.
+  void SetOrigin(Origin origin);
+
+  //! Return the origin of the target.
+  Origin GetOrigin() const;
 
   //! Get the cmMakefile that owns this target.
   cmMakefile* GetMakefile() const;
@@ -181,6 +200,8 @@ public:
   //! Get the utilities used by this target
   std::set<BT<std::pair<std::string, bool>>> const& GetUtilities() const;
 
+  void SetSymbolic(bool value);
+
   //! Set/Get a property of this target file
   void SetProperty(std::string const& prop, cmValue value);
   void SetProperty(std::string const& prop, std::nullptr_t)
@@ -220,9 +241,12 @@ public:
   bool IsForeign() const;
   bool IsPerConfig() const;
   bool IsRuntimeBinary() const;
+  bool IsSymbolic() const;
   bool CanCompileSources() const;
+  void SetIsForTryCompile();
+  bool IsForTryCompile() const;
 
-  bool GetMappedConfig(std::string const& desired_config, cmValue& loc,
+  bool GetMappedConfig(std::string const& desiredConfig, cmValue& loc,
                        cmValue& imp, std::string& suffix) const;
 
   //! Return whether this target is an executable with symbol exports enabled.
@@ -260,7 +284,7 @@ public:
   void InsertPrecompileHeader(BT<std::string> const& entry);
 
   void AppendBuildInterfaceIncludes();
-  void FinalizeTargetConfiguration(cmBTStringRange const& compileDefinitions);
+  void FinalizeTargetConfiguration(cmBTStringRange compileDefinitions);
 
   std::string GetDebugGeneratorExpressions(std::string const& value,
                                            cmTargetLinkLibraryType llt) const;
@@ -269,7 +293,7 @@ public:
   std::set<std::string> const& GetSystemIncludeDirectories() const;
 
   void AddInstallIncludeDirectories(cmTargetExport const& te,
-                                    cmStringRange const& incs);
+                                    cmStringRange incs);
   cmStringRange GetInstallIncludeDirectoriesEntries(
     cmTargetExport const& te) const;
 
@@ -283,8 +307,10 @@ public:
   cmBTStringRange GetIncludeDirectoriesEntries() const;
 
   cmBTStringRange GetCompileOptionsEntries() const;
+  cmBTStringRange GetImportedCxxModulesCompileOptionsEntries() const;
 
   cmBTStringRange GetCompileFeaturesEntries() const;
+  cmBTStringRange GetImportedCxxModulesCompileFeaturesEntries() const;
 
   cmBTStringRange GetCompileDefinitionsEntries() const;
 
@@ -302,18 +328,25 @@ public:
   cmBTStringRange GetLinkInterfaceDirectEntries() const;
   cmBTStringRange GetLinkInterfaceDirectExcludeEntries() const;
 
+  void CopyUsageEffects(cmGeneratorTarget const* gt,
+                        std::string const& config);
   void CopyPolicyStatuses(cmTarget const* tgt);
-  void CopyImportedCxxModulesEntries(cmTarget const* tgt);
-  void CopyImportedCxxModulesProperties(cmTarget const* tgt);
+  void CopyCxxModulesEntries(cmTarget const* tgt);
+  void CopyCxxModulesProperties(cmTarget const* tgt);
 
-  cmBTStringRange GetHeaderSetsEntries() const;
-  cmBTStringRange GetCxxModuleSetsEntries() const;
+  cmBTStringRange GetFileSetsEntries(cm::string_view type) const;
 
-  cmBTStringRange GetInterfaceHeaderSetsEntries() const;
-  cmBTStringRange GetInterfaceCxxModuleSetsEntries() const;
+  cmBTStringRange GetInterfaceFileSetsEntries(cm::string_view type) const;
 
-  std::string ImportedGetFullPath(std::string const& config,
-                                  cmStateEnums::ArtifactType artifact) const;
+  enum class ImportArtifactMissingOk
+  {
+    No,
+    Yes
+  };
+
+  std::string ImportedGetFullPath(
+    std::string const& config, cmStateEnums::ArtifactType artifact,
+    ImportArtifactMissingOk missingOk = ImportArtifactMissingOk::No) const;
 
   struct StrictTargetComparison
   {
@@ -322,21 +355,31 @@ public:
 
   cmFileSet const* GetFileSet(std::string const& name) const;
   cmFileSet* GetFileSet(std::string const& name);
-  std::pair<cmFileSet*, bool> GetOrCreateFileSet(std::string const& name,
-                                                 std::string const& type,
-                                                 cmFileSetVisibility vis);
+  std::pair<cmFileSet*, bool> GetOrCreateFileSet(
+    std::string const& name, std::string const& type,
+    cm::FileSetMetadata::Visibility vis);
 
   std::vector<std::string> GetAllFileSetNames() const;
+  std::vector<std::string> GetAllPrivateFileSets() const;
   std::vector<std::string> GetAllInterfaceFileSets() const;
 
-  static std::string GetFileSetsPropertyName(std::string const& type);
-  static std::string GetInterfaceFileSetsPropertyName(std::string const& type);
+  std::string GetFileSetsPropertyName(std::string const& type) const;
+  std::string GetInterfaceFileSetsPropertyName(std::string const& type) const;
 
   bool HasFileSets() const;
 
 private:
   // Internal representation details.
   friend class cmGeneratorTarget;
+
+  bool GetMappedConfigOld(std::string const& desired_config, cmValue& loc,
+                          cmValue& imp, std::string& suffix) const;
+  bool GetMappedConfigNew(std::string desiredConfig, cmValue& loc,
+                          cmValue& imp, std::string& suffix) const;
+  cmValue GetLocation(std::string const& base,
+                      std::string const& suffix) const;
+  bool GetLocation(std::string const& config, cmValue& loc, cmValue& imp,
+                   std::string& suffix) const;
 
   char const* GetSuffixVariableInternal(
     cmStateEnums::ArtifactType artifact) const;

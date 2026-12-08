@@ -35,6 +35,19 @@ block()
       set(CTEST_TLS_VERIFY "$ENV{CMAKE_TLS_VERIFY}")
     endif()
   endif()
+
+  if(CTEST_TEST_COVERAGE_TOOL STREQUAL "LLVM-COV")
+    find_program(CTEST_TEST_COVERAGE_MERGE_EXECUTABLE llvm-profdata)
+    if(NOT CTEST_TEST_COVERAGE_MERGE_EXECUTABLE)
+      set(CTEST_TEST_COVERAGE_MERGE_EXECUTABLE "llvm-profdata")
+    endif()
+
+        find_program(CTEST_TEST_COVERAGE_MERGE_EXECUTABLE llvm-cov)
+    if(NOT CTEST_TEST_COVERAGE_DATA_EXEUCUTABLE)
+      set(CTEST_TEST_COVERAGE_DATA_EXECUTABLE "llvm-cov")
+    endif()
+  endif()
+
   if(CTEST_NEW_FORMAT)
     configure_file(
       ${CMAKE_ROOT}/Modules/DartConfiguration.tcl.in
@@ -86,7 +99,7 @@ if(NOT _CTEST_TARGETS_ADDED)
   endforeach()
 
   # For Makefile generators add more granular targets.
-  if("${CMAKE_GENERATOR}" MATCHES "(Ninja|Make)")
+  if("${CMAKE_GENERATOR}" MATCHES "(Ninja|Make|FASTBuild)")
     # Make targets for Experimental builds
     foreach(mode Nightly Experimental Continuous)
       foreach(testtype

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -168,7 +169,7 @@ void checkPropertyConsistency(cmGeneratorTarget const* depender,
 
   for (std::string const& p : props) {
     std::string pname = cmSystemTools::HelpFileName(p);
-    std::string pfile = pdir + pname + ".rst";
+    std::string pfile = cmStrCat(pdir, pname, ".rst");
     if (cmSystemTools::FileExists(pfile, true)) {
       std::ostringstream e;
       e << "Target \"" << dependee->GetName() << "\" has property \"" << p
@@ -678,8 +679,9 @@ PropertyType checkInterfacePropertyCompatibility(cmGeneratorTarget const* tgt,
       if (propInitialized) {
         std::pair<bool, PropertyType> consistent =
           consistentProperty(propContent, ifacePropContent, t);
-        report += reportEntry;
-        report += compatibilityAgree(t, propContent != consistent.second);
+        report =
+          cmStrCat(std::move(report), reportEntry,
+                   compatibilityAgree(t, propContent != consistent.second));
         if (!consistent.first) {
           std::ostringstream e;
           e << "The INTERFACE_" << p << " property of \""
@@ -691,7 +693,7 @@ PropertyType checkInterfacePropertyCompatibility(cmGeneratorTarget const* tgt,
         propContent = consistent.second;
         continue;
       }
-      report += reportEntry + "(Interface set)\n";
+      report = cmStrCat(std::move(report), reportEntry, "(Interface set)\n");
       propContent = ifacePropContent;
       propInitialized = true;
     } else {

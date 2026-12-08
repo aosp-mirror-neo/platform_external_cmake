@@ -122,6 +122,8 @@ static unsigned short const info_byte_order_little_endian[] = {
 #  define ARCHITECTURE_ID "sparcv9"
 #elif defined(__sparc) || defined(__sparc__)
 #  define ARCHITECTURE_ID "sparc"
+#elif defined(__sw_64) || defined(__sw_64__)
+#  define ARCHITECTURE_ID "sw_64"
 #elif defined(__hppa) || defined(__hppa__)
 #  if defined(__LP64__)
 #    define ARCHITECTURE_ID "parisc64"
@@ -142,6 +144,10 @@ static unsigned short const info_byte_order_little_endian[] = {
 #  else
 #    define ARCHITECTURE_ID "ppc"
 #  endif
+#elif defined(__wasm64) || defined(__wasm64__)
+#  define ARCHITECTURE_ID "wasm64"
+#elif defined(__wasm32) || defined(__wasm32__)
+#  define ARCHITECTURE_ID "wasm32"
 #endif
 
 /* Construct the string literal in pieces to prevent the source from

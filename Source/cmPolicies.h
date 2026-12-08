@@ -579,7 +579,7 @@ class cmMakefile;
          "GNUInstallDirs caches CMAKE_INSTALL_* with leading 'usr/' for "     \
          "install prefix '/'.",                                               \
          4, 1, 0, WARN)                                                       \
-  SELECT(POLICY, CMP194, "MSVC is not an assembler for language ASM.", 4, 1,  \
+  SELECT(POLICY, CMP0194, "MSVC is not an assembler for language ASM.", 4, 1, \
          0, WARN)                                                             \
   SELECT(                                                                     \
     POLICY, CMP0195,                                                          \
@@ -589,6 +589,75 @@ class cmMakefile;
          "The CMakeDetermineVSServicePack module is removed.", 4, 1, 0, WARN) \
   SELECT(POLICY, CMP0197,                                                     \
          "MSVC link -machine: flag is not in CMAKE_*_LINKER_FLAGS.", 4, 1, 0, \
+         WARN)                                                                \
+  SELECT(POLICY, CMP0198,                                                     \
+         "CMAKE_PARENT_LIST_FILE is not defined in CMakeLists.txt.", 4, 2, 0, \
+         WARN)                                                                \
+  SELECT(POLICY, CMP0199,                                                     \
+         "$<CONFIG:cfgs> does not match mapped configurations that are not "  \
+         "selected.",                                                         \
+         4, 2, 0, WARN)                                                       \
+  SELECT(POLICY, CMP0200,                                                     \
+         "Location and configuration selection for imported targets is more " \
+         "consistent.",                                                       \
+         4, 2, 0, WARN)                                                       \
+  SELECT(POLICY, CMP0201,                                                     \
+         "Python::NumPy does not depend on Python::Development.Module.", 4,   \
+         2, 0, WARN)                                                          \
+  SELECT(POLICY, CMP0202,                                                     \
+         "PDB file names always include their target's per-config POSTFIX.",  \
+         4, 2, 0, WARN)                                                       \
+  SELECT(POLICY, CMP0203,                                                     \
+         "_WINDLL is defined for shared libraries targeting the MSVC ABI.",   \
+         4, 2, 0, WARN)                                                       \
+  SELECT(POLICY, CMP0204,                                                     \
+         "A character set is always defined when targeting the MSVC ABI.", 4, \
+         2, 0, WARN)                                                          \
+  SELECT(POLICY, CMP0205,                                                     \
+         "file(CREATE_LINK) with COPY_ON_ERROR copies directory content.", 4, \
+         3, 0, WARN)                                                          \
+  SELECT(POLICY, CMP0206,                                                     \
+         "The CPack Archive Generator defaults to UID 0 and GID 0.", 4, 3, 0, \
+         WARN)                                                                \
+  SELECT(POLICY, CMP0207,                                                     \
+         "file(GET_RUNTIME_DEPENDENCIES) normalizes paths before matching.",  \
+         4, 3, 0, WARN)                                                       \
+  SELECT(POLICY, CMP0208, "export(EXPORT) does not allow empty arguments.",   \
+         4, 3, 0, WARN)                                                       \
+  SELECT(POLICY, CMP0209,                                                     \
+         "Verify interface header sets checks executables without exports.",  \
+         4, 3, 0, WARN)                                                       \
+  SELECT(POLICY, CMP0210,                                                     \
+         "CMAKE_<LANG>_LINK_FLAGS adds link flags to all target types.", 4,   \
+         3, 0, WARN)                                                          \
+  SELECT(POLICY, CMP0211,                                                     \
+         "A file may belong to at most one non-HEADERS file set in a "        \
+         "target.",                                                           \
+         4, 4, 0, WARN)                                                       \
+  SELECT(POLICY, CMP0212,                                                     \
+         "add_custom_command DEPENDS does not strip .exe suffixes.", 4, 4, 0, \
+         WARN)                                                                \
+  SELECT(POLICY, CMP0213,                                                     \
+         "file(ARCHIVE_{CREATE,EXTRACT}) encode archive paths as UTF-8 by "   \
+         "default.",                                                          \
+         4, 4, 0, WARN)                                                       \
+  SELECT(POLICY, CMP0214,                                                     \
+         "Honor CMAKE_EXE_LINKER_FLAGS for Swift executable targets.", 4, 4,  \
+         0, WARN)                                                             \
+  SELECT(POLICY, CMP0215,                                                     \
+         "Ninja generators emit Swift modules separately from compilation.",  \
+         4, 4, 0, WARN)                                                       \
+  SELECT(POLICY, CMP0216, "Swift targets have a default project name.", 4, 4, \
+         0, WARN)                                                             \
+  SELECT(POLICY, CMP0217,                                                     \
+         "The MACROS directory property does not exist anymore.", 4, 4, 0,    \
+         WARN)                                                                \
+  SELECT(POLICY, CMP0218,                                                     \
+         "The CMAKE_WARN_DEPRECATED and CMAKE_ERROR_DEPRECATED variables "    \
+         "are ignored.",                                                      \
+         4, 4, 0, WARN)                                                       \
+  SELECT(POLICY, CMP0219,                                                     \
+         "Macro invocations preserve backslashes in arguments.", 4, 4, 0,     \
          WARN)
 
 #define CM_SELECT_ID(F, A1, A2, A3, A4, A5, A6) F(A1)
@@ -637,11 +706,23 @@ class cmMakefile;
   F(CMP0179)                                                                  \
   F(CMP0181)                                                                  \
   F(CMP0182)                                                                  \
-  F(CMP0195)
+  F(CMP0195)                                                                  \
+  F(CMP0199)                                                                  \
+  F(CMP0200)                                                                  \
+  F(CMP0202)                                                                  \
+  F(CMP0203)                                                                  \
+  F(CMP0204)                                                                  \
+  F(CMP0209)                                                                  \
+  F(CMP0210)                                                                  \
+  F(CMP0211)                                                                  \
+  F(CMP0214)                                                                  \
+  F(CMP0215)                                                                  \
+  F(CMP0216)
 
 #define CM_FOR_EACH_CUSTOM_COMMAND_POLICY(F)                                  \
   F(CMP0116)                                                                  \
-  F(CMP0147)
+  F(CMP0147)                                                                  \
+  F(CMP0212)
 
 /** \class cmPolicies
  * \brief Handles changes in CMake behavior and policies
@@ -668,14 +749,15 @@ public:
 
     /** \brief Always the last entry.
      *
-     * Useful mostly to avoid adding a comma the last policy when adding a new
-     * one.
+     * Useful mostly to avoid adding a comma the last policy when adding
+     * a new one.
      */
     CMPCOUNT
   };
 
   //! convert a string policy ID into a number
-  static bool GetPolicyID(char const* id, /* out */ cmPolicies::PolicyID& pid);
+  static bool GetPolicyID(char const* id,
+                          /* out */ cmPolicies::PolicyID& pid);
 
   //! Return whether a policy has been removed.
   static bool IsRemoved(cmPolicies::PolicyID id);

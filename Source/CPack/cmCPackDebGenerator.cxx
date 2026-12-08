@@ -32,12 +32,13 @@ class DebGenerator
 public:
   DebGenerator(cmCPackLog* logger, std::string outputName, std::string workDir,
                std::string topLevelDir, std::string temporaryDir,
-               cmValue debianCompressionType, cmValue numThreads,
-               cmValue debianArchiveType,
+               cmValue debianCompressionType, cmValue debianCompressionLevel,
+               cmValue numThreads, cmValue debianArchiveType,
                std::map<std::string, std::string> controlValues,
                bool genShLibs, std::string shLibsFilename, bool genPostInst,
                std::string postInst, bool genPostRm, std::string postRm,
-               cmValue controlExtra, bool permissionStrctPolicy,
+               bool genTriggers, std::string triggers, cmValue controlExtra,
+               bool permissionStrctPolicy,
                std::vector<std::string> packageFiles);
 
   bool generate() const;
@@ -65,20 +66,24 @@ private:
   std::string const PostInst;
   bool const GenPostRm;
   std::string const PostRm;
+  bool const GenTriggers;
+  std::string const Triggers;
   cmValue ControlExtra;
   bool const PermissionStrictPolicy;
   std::vector<std::string> const PackageFiles;
   cmArchiveWrite::Compress TarCompressionType;
+  int CompressionLevel = 0;
 };
 
 DebGenerator::DebGenerator(
   cmCPackLog* logger, std::string outputName, std::string workDir,
   std::string topLevelDir, std::string temporaryDir,
-  cmValue debCompressionType, cmValue numThreads, cmValue debianArchiveType,
-  std::map<std::string, std::string> controlValues, bool genShLibs,
-  std::string shLibsFilename, bool genPostInst, std::string postInst,
-  bool genPostRm, std::string postRm, cmValue controlExtra,
-  bool permissionStrictPolicy, std::vector<std::string> packageFiles)
+  cmValue debCompressionType, cmValue debCompressionLevel, cmValue numThreads,
+  cmValue debianArchiveType, std::map<std::string, std::string> controlValues,
+  bool genShLibs, std::string shLibsFilename, bool genPostInst,
+  std::string postInst, bool genPostRm, std::string postRm, bool genTriggers,
+  std::string triggers, cmValue controlExtra, bool permissionStrictPolicy,
+  std::vector<std::string> packageFiles)
   : Logger(logger)
   , OutputName(std::move(outputName))
   , WorkDir(std::move(workDir))
@@ -92,6 +97,8 @@ DebGenerator::DebGenerator(
   , PostInst(std::move(postInst))
   , GenPostRm(genPostRm)
   , PostRm(std::move(postRm))
+  , GenTriggers(genTriggers)
+  , Triggers(std::move(triggers))
   , ControlExtra(controlExtra)
   , PermissionStrictPolicy(permissionStrictPolicy)
   , PackageFiles(std::move(packageFiles))
@@ -134,6 +141,19 @@ DebGenerator::DebGenerator(
     }
   } else {
     this->NumThreads = 1;
+  }
+
+  if (debCompressionLevel) {
+    long compressionLevel;
+    if (!cmStrToLong(*debCompressionLevel, &compressionLevel)) {
+      compressionLevel = 0;
+      cmCPackLogger(cmCPackLog::LOG_ERROR,
+                    "Unrecognized compression level: " << debCompressionLevel
+                                                       << std::endl);
+    }
+    this->CompressionLevel = static_cast<int>(compressionLevel);
+  } else {
+    this->CompressionLevel = 0;
   }
 }
 
@@ -191,9 +211,9 @@ bool DebGenerator::generateDataTar() const
                     << filename_data_tar << "\" for writing" << std::endl);
     return false;
   }
-  cmArchiveWrite data_tar(fileStream_data_tar, this->TarCompressionType,
-                          this->DebianArchiveType, 0,
-                          static_cast<int>(this->NumThreads));
+  cmArchiveWrite data_tar(
+    fileStream_data_tar, this->TarCompressionType, this->DebianArchiveType,
+    "UTF-8", this->CompressionLevel, static_cast<int>(this->NumThreads));
   if (!data_tar.Open()) {
     cmCPackLogger(cmCPackLog::LOG_ERROR,
                   "Error opening the archive \""
@@ -282,7 +302,7 @@ std::string DebGenerator::generateMD5File() const
   cmGeneratedFileStream out;
   out.Open(md5filename, false, true);
 
-  std::string topLevelWithTrailingSlash = cmStrCat(this->TemporaryDir, '/');
+  std::string topLevelWithTrailingSlash = cmStrCat(this->WorkDir, '/');
   for (std::string const& file : this->PackageFiles) {
     // hash only regular files
     if (cmSystemTools::FileIsDirectory(file) ||
@@ -312,7 +332,8 @@ std::string DebGenerator::generateMD5File() const
 
 bool DebGenerator::generateControlTar(std::string const& md5Filename) const
 {
-  std::string filename_control_tar = this->WorkDir + "/control.tar.gz";
+  std::string filename_control_tar =
+    this->WorkDir + "/control.tar" + this->CompressionSuffix;
 
   cmGeneratedFileStream fileStream_control_tar;
   fileStream_control_tar.Open(filename_control_tar, false, true);
@@ -322,9 +343,9 @@ bool DebGenerator::generateControlTar(std::string const& md5Filename) const
                     << filename_control_tar << "\" for writing" << std::endl);
     return false;
   }
-  cmArchiveWrite control_tar(fileStream_control_tar,
-                             cmArchiveWrite::CompressGZip,
-                             this->DebianArchiveType);
+  cmArchiveWrite control_tar(fileStream_control_tar, this->TarCompressionType,
+                             this->DebianArchiveType, "UTF-8",
+                             this->CompressionLevel);
   if (!control_tar.Open()) {
     cmCPackLogger(cmCPackLog::LOG_ERROR,
                   "Error opening the archive \""
@@ -414,14 +435,28 @@ bool DebGenerator::generateControlTar(std::string const& md5Filename) const
     control_tar.SetPermissions(permission644);
   }
 
+  if (this->GenTriggers) {
+    if (!control_tar.Add(this->Triggers, this->WorkDir.length(), ".")) {
+      cmCPackLogger(cmCPackLog::LOG_ERROR,
+                    "Error adding file to tar:\n"
+                    "#top level directory: "
+                      << this->WorkDir
+                      << "\n"
+                         "#file: \"triggers\"\n"
+                         "#error:"
+                      << control_tar.GetError() << std::endl);
+      return false;
+    }
+  }
+
   // for the other files, we use
   // -either the original permission on the files
   // -either a permission strictly defined by the Debian policies
   if (this->ControlExtra) {
     // permissions are now controlled by the original file permissions
 
-    static char const* strictFiles[] = { "config", "postinst", "postrm",
-                                         "preinst", "prerm" };
+    static char const* strictFiles[] = { "config",  "postinst", "postrm",
+                                         "preinst", "prerm",    "triggers" };
     std::set<std::string> setStrictFiles(
       strictFiles, strictFiles + sizeof(strictFiles) / sizeof(strictFiles[0]));
 
@@ -484,7 +519,8 @@ bool DebGenerator::generateDeb() const
   deb.SetUNAMEAndGNAME("root", "root");
 
   if (!deb.Add(tlDir + "debian-binary", tlDir.length()) ||
-      !deb.Add(tlDir + "control.tar.gz", tlDir.length()) ||
+      !deb.Add(tlDir + "control.tar" + this->CompressionSuffix,
+               tlDir.length()) ||
       !deb.Add(tlDir + "data.tar" + this->CompressionSuffix, tlDir.length())) {
     cmCPackLogger(cmCPackLog::LOG_ERROR,
                   "Error creating debian package:\n"
@@ -821,6 +857,7 @@ bool cmCPackDebGenerator::createDeb()
 
   std::string const postinst = strGenWDIR + "/postinst";
   std::string const postrm = strGenWDIR + "/postrm";
+  std::string const triggers = strGenWDIR + "/triggers";
   if (this->IsOn("GEN_CPACK_DEBIAN_GENERATE_POSTINST")) {
     cmGeneratedFileStream out;
     out.Open(postinst, false, true);
@@ -839,16 +876,23 @@ bool cmCPackDebGenerator::createDeb()
            "\tldconfig\n"
            "fi\n";
   }
+  if (this->IsOn("GEN_CPACK_DEBIAN_GENERATE_LDCONFIG_TRIGGERS")) {
+    cmGeneratedFileStream out;
+    out.Open(triggers, false, true);
+    out << "activate-noawait ldconfig\n";
+  }
 
   DebGenerator gen(
     this->Logger, this->GetOption("GEN_CPACK_OUTPUT_FILE_NAME"), strGenWDIR,
     this->GetOption("CPACK_TOPLEVEL_DIRECTORY"),
     this->GetOption("CPACK_TEMPORARY_DIRECTORY"),
     this->GetOption("GEN_CPACK_DEBIAN_COMPRESSION_TYPE"),
+    this->GetOption("GEN_CPACK_DEBIAN_COMPRESSION_LEVEL"),
     this->GetOption("CPACK_THREADS"),
     this->GetOption("GEN_CPACK_DEBIAN_ARCHIVE_TYPE"), controlValues, gen_shibs,
     shlibsfilename, this->IsOn("GEN_CPACK_DEBIAN_GENERATE_POSTINST"), postinst,
     this->IsOn("GEN_CPACK_DEBIAN_GENERATE_POSTRM"), postrm,
+    this->IsOn("GEN_CPACK_DEBIAN_GENERATE_LDCONFIG_TRIGGERS"), triggers,
     this->GetOption("GEN_CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA"),
     this->IsSet("GEN_CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION"),
     this->packageFiles);
@@ -900,9 +944,10 @@ bool cmCPackDebGenerator::createDbgsymDDeb()
     this->GetOption("CPACK_TOPLEVEL_DIRECTORY"),
     this->GetOption("CPACK_TEMPORARY_DIRECTORY"),
     this->GetOption("GEN_CPACK_DEBIAN_COMPRESSION_TYPE"),
+    this->GetOption("GEN_CPACK_DEBIAN_COMPRESSION_LEVEL"),
     this->GetOption("CPACK_THREADS"),
     this->GetOption("GEN_CPACK_DEBIAN_ARCHIVE_TYPE"), controlValues, false, "",
-    false, "", false, "", nullptr,
+    false, "", false, "", false, "", nullptr,
     this->IsSet("GEN_CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION"),
     this->packageFiles);
 

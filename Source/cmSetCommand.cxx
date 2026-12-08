@@ -2,16 +2,39 @@
    file LICENSE.rst or https://cmake.org/licensing for details.  */
 #include "cmSetCommand.h"
 
+#include <algorithm>
+
+#include <cm/optional>
+#include <cm/string_view>
+#include <cmext/string_view>
+
+#include "cmArgumentParser.h"
+#include "cmArgumentParserTypes.h"
+#include "cmDiagnostics.h"
 #include "cmExecutionStatus.h"
 #include "cmList.h"
 #include "cmMakefile.h"
-#include "cmMessageType.h"
 #include "cmRange.h"
 #include "cmState.h"
 #include "cmStateTypes.h"
 #include "cmStringAlgorithms.h"
 #include "cmSystemTools.h"
 #include "cmValue.h"
+
+namespace {
+void setENV(std::string const& var, cm::string_view val)
+{
+#ifdef _WIN32
+  if (val.empty()) {
+    // FIXME(#27285): On Windows, PutEnv previously treated empty as unset.
+    // KWSys was fixed, but we need to retain the behavior for compatibility.
+    cmSystemTools::UnPutEnv(var);
+    return;
+  }
+#endif
+  cmSystemTools::PutEnv(cmStrCat(var, '=', val));
+}
+}
 
 // cmSetCommand
 bool cmSetCommand(std::vector<std::string> const& args,
@@ -22,12 +45,11 @@ bool cmSetCommand(std::vector<std::string> const& args,
     return false;
   }
 
-  // watch for ENV signatures
   auto const& variable = args[0]; // VAR is always first
+  // watch for ENV{} signature
   if (cmHasLiteralPrefix(variable, "ENV{") && variable.size() > 5) {
     // what is the variable name
     auto const& varName = variable.substr(4, variable.size() - 5);
-    std::string putEnvArg = varName + "=";
 
     // what is the current value if any
     std::string currValue;
@@ -37,24 +59,99 @@ bool cmSetCommand(std::vector<std::string> const& args,
     if (args.size() > 1 && !args[1].empty()) {
       // but only if it is different from current value
       if (!currValueSet || currValue != args[1]) {
-        putEnvArg += args[1];
-        cmSystemTools::PutEnv(putEnvArg);
+        setENV(varName, args[1]);
       }
       // if there's extra arguments, warn user
       // that they are ignored by this command.
       if (args.size() > 2) {
-        std::string m = "Only the first value argument is used when setting "
-                        "an environment variable.  Argument '" +
-          args[2] + "' and later are unused.";
-        status.GetMakefile().IssueMessage(MessageType::AUTHOR_WARNING, m);
+        status.GetMakefile().IssueDiagnostic(
+          cmDiagnostics::CMD_AUTHOR,
+          cmStrCat("Only the first value argument is used when setting "
+                   "an environment variable.  Argument '",
+                   args[2] + "' and later are unused."));
       }
       return true;
     }
 
     // if it will be cleared, then clear it if it isn't already clear
     if (currValueSet) {
-      cmSystemTools::PutEnv(putEnvArg);
+      setENV(varName, ""_s);
     }
+    return true;
+  }
+
+  // watch for CACHE{} signature
+  if (cmHasLiteralPrefix(variable, "CACHE{") && variable.size() > 7 &&
+      cmHasSuffix(variable, '}')) {
+    // what is the variable name
+    auto const& varName = variable.substr(6, variable.size() - 7);
+    // VALUE handling
+    auto valueArg = std::find(args.cbegin() + 1, args.cend(), "VALUE");
+    if (valueArg == args.cend()) {
+      status.SetError("Required argument 'VALUE' is missing.");
+      return false;
+    }
+    auto value = cmMakeRange(valueArg + 1, args.cend());
+    // Handle options
+    struct Arguments : public ArgumentParser::ParseResult
+    {
+      ArgumentParser::Continue validateTypeValue(cm::string_view type)
+      {
+        if (!cmState::StringToCacheEntryType(std::string{ type },
+                                             this->Type)) {
+          this->AddKeywordError(
+            "TYPE"_s, cmStrCat("  invalid value: \""_s, type, "\"\n"_s));
+        }
+        return ArgumentParser::Continue::No;
+      }
+      cmStateEnums::CacheEntryType Type = cmStateEnums::UNINITIALIZED;
+      cm::optional<ArgumentParser::NonEmpty<std::vector<std::string>>> Help;
+      bool Force = false;
+    };
+    static auto const optionsParser =
+      cmArgumentParser<Arguments>{}
+        .Bind("TYPE"_s, &Arguments::validateTypeValue)
+        .Bind("HELP"_s, &Arguments::Help)
+        .Bind("FORCE"_s, &Arguments::Force);
+    std::vector<std::string> unrecognizedArguments;
+    auto parsedArgs = optionsParser.Parse(
+      cmMakeRange(args.cbegin() + 1, valueArg), &unrecognizedArguments);
+    if (!unrecognizedArguments.empty()) {
+      status.SetError(cmStrCat("Called with unsupported argument(s): ",
+                               cmJoin(unrecognizedArguments, ",  "_s), '.'));
+      return false;
+    }
+    if (parsedArgs.MaybeReportError(status.GetMakefile())) {
+      return false;
+    }
+
+    // see if this is already in the cache
+    cmState* state = status.GetMakefile().GetState();
+    cmValue existingValue = state->GetCacheEntryValue(varName);
+    cmStateEnums::CacheEntryType existingType =
+      state->GetCacheEntryType(varName);
+    if (parsedArgs.Type == cmStateEnums::UNINITIALIZED) {
+      parsedArgs.Type = existingType == cmStateEnums::UNINITIALIZED
+        ? cmStateEnums::STRING
+        : existingType;
+    }
+    std::string help = parsedArgs.Help
+      ? cmJoin(*parsedArgs.Help, "")
+      : *state->GetCacheEntryProperty(varName, "HELPSTRING");
+    if (existingValue && existingType != cmStateEnums::UNINITIALIZED) {
+      // if the set is trying to CACHE the value but the value
+      // is already in the cache and the type is not internal
+      // then leave now without setting any definitions in the cache
+      // or the makefile
+      if (parsedArgs.Type != cmStateEnums::INTERNAL && !parsedArgs.Force) {
+        return true;
+      }
+    }
+
+    status.GetMakefile().AddCacheDefinition(
+      varName,
+      valueArg == args.cend() ? *existingValue : cmList::to_string(value),
+      help, parsedArgs.Type, parsedArgs.Force);
     return true;
   }
 
@@ -133,9 +230,10 @@ bool cmSetCommand(std::vector<std::string> const& args,
   if (cache) {
     std::string::size_type cacheStart = args.size() - 3 - (force ? 1 : 0);
     if (!cmState::StringToCacheEntryType(args[cacheStart + 1], type)) {
-      std::string m = "implicitly converting '" + args[cacheStart + 1] +
-        "' to 'STRING' type.";
-      status.GetMakefile().IssueMessage(MessageType::AUTHOR_WARNING, m);
+      status.GetMakefile().IssueDiagnostic(cmDiagnostics::CMD_AUTHOR,
+                                           cmStrCat("implicitly converting '",
+                                                    args[cacheStart + 1],
+                                                    "' to 'STRING' type."));
       // Setting this may not be required, since it's
       // initialized as a string. Keeping this here to
       // ensure that the type is actually converting to a string.

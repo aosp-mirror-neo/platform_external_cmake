@@ -4,29 +4,32 @@
 #include "cmGeneratorTarget.h"
 /* clang-format on */
 
+#include "cmConfigure.h"
+
+#include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
 #include <sstream>
 #include <string>
-#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include <cm/string_view>
 #include <cmext/algorithm>
-#include <cmext/string_view>
 
 #include "cmsys/RegularExpression.hxx"
 
-#include "cmAlgorithms.h"
 #include "cmEvaluatedTargetProperty.h"
-#include "cmFileSet.h"
+#include "cmFileSetMetadata.h"
 #include "cmGenExContext.h"
 #include "cmGeneratorExpression.h"
 #include "cmGeneratorExpressionDAGChecker.h"
+#include "cmGeneratorFileSet.h"
+#include "cmGeneratorFileSets.h"
 #include "cmGlobalGenerator.h"
 #include "cmLinkItem.h"
 #include "cmList.h"
@@ -34,10 +37,12 @@
 #include "cmLocalGenerator.h"
 #include "cmMakefile.h"
 #include "cmMessageType.h"
+#include "cmPolicies.h"
 #include "cmSourceFile.h"
 #include "cmSourceFileLocation.h"
 #include "cmSourceGroup.h"
 #include "cmStateTypes.h"
+#include "cmStringAlgorithms.h"
 #include "cmSystemTools.h"
 #include "cmTarget.h"
 #include "cmValue.h"
@@ -49,25 +54,27 @@ using UseTo = cmGeneratorTarget::UseTo;
 void AddObjectEntries(cmGeneratorTarget const* headTarget,
                       cm::GenEx::Context const& context,
                       cmGeneratorExpressionDAGChecker* dagChecker,
-                      EvaluatedTargetPropertyEntries& entries)
+                      cm::EvaluatedTargetPropertyEntries& entries)
 {
   if (cmLinkImplementationLibraries const* impl =
         headTarget->GetLinkImplementationLibraries(context.Config,
                                                    UseTo::Link)) {
     entries.HadContextSensitiveCondition = impl->HadContextSensitiveCondition;
-    for (cmLinkImplItem const& lib : impl->Libraries) {
+    for (cmLinkItem const& lib : impl->Libraries) {
       if (lib.Target &&
           lib.Target->GetType() == cmStateEnums::OBJECT_LIBRARY) {
         std::string uniqueName =
           headTarget->GetGlobalGenerator()->IndexGeneratorTargetUniquely(
             lib.Target);
-        std::string genex = "$<TARGET_OBJECTS:" + std::move(uniqueName) + ">";
+        std::string genex =
+          cmStrCat("$<TARGET_OBJECTS:", std::move(uniqueName), '>');
         cmGeneratorExpression ge(*headTarget->Makefile->GetCMakeInstance(),
                                  lib.Backtrace);
-        std::unique_ptr<cmCompiledGeneratorExpression> cge = ge.Parse(genex);
+        std::unique_ptr<cmCompiledGeneratorExpression> cge =
+          ge.Parse(std::move(genex));
         cge->SetEvaluateForBuildsystem(true);
 
-        EvaluatedTargetPropertyEntry ee(lib, lib.Backtrace);
+        cm::EvaluatedTargetPropertyEntry ee(lib, lib.Backtrace);
         cmExpandList(cge->Evaluate(context, dagChecker, headTarget),
                      ee.Values);
         if (cge->GetHadContextSensitiveCondition()) {
@@ -79,101 +86,34 @@ void AddObjectEntries(cmGeneratorTarget const* headTarget,
   }
 }
 
-void addFileSetEntry(cmGeneratorTarget const* headTarget,
-                     cm::GenEx::Context const& context,
-                     cmGeneratorExpressionDAGChecker* dagChecker,
-                     cmFileSet const* fileSet,
-                     EvaluatedTargetPropertyEntries& entries)
-{
-  auto dirCges = fileSet->CompileDirectoryEntries();
-  auto dirs = fileSet->EvaluateDirectoryEntries(dirCges, context, headTarget,
-                                                dagChecker);
-  bool contextSensitiveDirs = false;
-  for (auto const& dirCge : dirCges) {
-    if (dirCge->GetHadContextSensitiveCondition()) {
-      contextSensitiveDirs = true;
-      break;
-    }
-  }
-  cmake* cm = headTarget->GetLocalGenerator()->GetCMakeInstance();
-  for (auto& entryCge : fileSet->CompileFileEntries()) {
-    auto tpe = cmGeneratorTarget::TargetPropertyEntry::CreateFileSet(
-      dirs, contextSensitiveDirs, std::move(entryCge), fileSet);
-    entries.Entries.emplace_back(
-      EvaluateTargetPropertyEntry(headTarget, context, dagChecker, *tpe));
-    EvaluatedTargetPropertyEntry const& entry = entries.Entries.back();
-    for (auto const& file : entry.Values) {
-      auto* sf = headTarget->Makefile->GetOrCreateSource(file);
-      if (fileSet->GetType() == "HEADERS"_s) {
-        sf->SetProperty("HEADER_FILE_ONLY", "TRUE");
-      }
-
-#ifndef CMAKE_BOOTSTRAP
-      std::string e;
-      std::string w;
-      auto path = sf->ResolveFullPath(&e, &w);
-      if (!w.empty()) {
-        cm->IssueMessage(MessageType::AUTHOR_WARNING, w, entry.Backtrace);
-      }
-      if (path.empty()) {
-        if (!e.empty()) {
-          cm->IssueMessage(MessageType::FATAL_ERROR, e, entry.Backtrace);
-        }
-        return;
-      }
-      bool found = false;
-      for (auto const& sg : headTarget->Makefile->GetSourceGroups()) {
-        if (sg.MatchChildrenFiles(path)) {
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        if (fileSet->GetType() == "HEADERS"_s) {
-          headTarget->Makefile->GetOrCreateSourceGroup("Header Files")
-            ->AddGroupFile(path);
-        }
-      }
-#endif
-    }
-  }
-}
-
 void AddFileSetEntries(cmGeneratorTarget const* headTarget,
+                       cmGeneratorFileSets const* fileSets,
                        cm::GenEx::Context const& context,
                        cmGeneratorExpressionDAGChecker* dagChecker,
-                       EvaluatedTargetPropertyEntries& entries)
+                       cm::EvaluatedTargetPropertyEntries& entries)
 {
-  for (auto const& entry : headTarget->Target->GetHeaderSetsEntries()) {
-    for (auto const& name : cmList{ entry.Value }) {
-      auto const* headerSet = headTarget->Target->GetFileSet(name);
-      addFileSetEntry(headTarget, context, dagChecker, headerSet, entries);
-    }
-  }
-  for (auto const& entry : headTarget->Target->GetCxxModuleSetsEntries()) {
-    for (auto const& name : cmList{ entry.Value }) {
-      auto const* cxxModuleSet = headTarget->Target->GetFileSet(name);
-      addFileSetEntry(headTarget, context, dagChecker, cxxModuleSet, entries);
-    }
-  }
+  auto sources = fileSets->GetSources(context, headTarget, dagChecker);
+  entries =
+    EvaluateTargetPropertyEntries(headTarget, context, dagChecker, sources);
 }
 
-bool processSources(cmGeneratorTarget const* tgt,
-                    EvaluatedTargetPropertyEntries& entries,
+bool processSources(cmGeneratorTarget const* tgt, std::string const& config,
+                    cm::EvaluatedTargetPropertyEntries& entries,
                     std::vector<BT<std::string>>& srcs,
                     std::unordered_set<std::string>& uniqueSrcs,
-                    bool debugSources)
+                    bool debugSources,
+                    std::function<void(cmSourceFile*)> postProcess = {})
 {
   cmMakefile* mf = tgt->Target->GetMakefile();
 
   bool contextDependent = entries.HadContextSensitiveCondition;
 
-  for (EvaluatedTargetPropertyEntry& entry : entries.Entries) {
+  for (cm::EvaluatedTargetPropertyEntry& entry : entries.Entries) {
     if (entry.ContextDependent) {
       contextDependent = true;
     }
 
-    cmLinkImplItem const& item = entry.LinkImplItem;
+    cmLinkItem const& item = entry.LinkItem;
     std::string const& targetName = item.AsStr();
 
     for (std::string& src : entry.Values) {
@@ -181,13 +121,13 @@ bool processSources(cmGeneratorTarget const* tgt,
       std::string e;
       std::string w;
       std::string fullPath = sf->ResolveFullPath(&e, &w);
-      cmake* cm = tgt->GetLocalGenerator()->GetCMakeInstance();
+      cmLocalGenerator const* const lg = tgt->GetLocalGenerator();
       if (!w.empty()) {
-        cm->IssueMessage(MessageType::AUTHOR_WARNING, w, entry.Backtrace);
+        lg->IssuePolicyWarning(cmPolicies::CMP0115, {}, w, entry.Backtrace);
       }
       if (fullPath.empty()) {
         if (!e.empty()) {
-          cm->IssueMessage(MessageType::FATAL_ERROR, e, entry.Backtrace);
+          lg->IssueMessage(MessageType::FATAL_ERROR, e, entry.Backtrace);
         }
         return contextDependent;
       }
@@ -207,21 +147,60 @@ bool processSources(cmGeneratorTarget const* tgt,
         return contextDependent;
       }
       src = fullPath;
+
+      if (postProcess) {
+        postProcess(sf);
+      }
     }
     std::string usedSources;
     for (std::string const& src : entry.Values) {
       if (uniqueSrcs.insert(src).second) {
         srcs.emplace_back(src, entry.Backtrace);
         if (debugSources) {
-          usedSources += " * " + src + "\n";
+          usedSources += cmStrCat(" * ", src, '\n');
+        }
+      } else {
+        auto const& fileSets =
+          tgt->GetGeneratorFileSets()->GetAllFileSetsForSource(config, src);
+        if (fileSets.empty()) {
+          continue;
+        }
+        auto fileMustBeUnique = [&fileSets]() -> bool {
+          return std::none_of(
+            fileSets.begin(), fileSets.end(),
+            [](cmGeneratorFileSet const* fileSet) {
+              return cm::FileSetMetadata::GetAttributes(fileSet->GetType())
+                .contains(cm::FileSetMetadata::FileSetAttributes::
+                            FilesInMultipleFileSets);
+            });
+        };
+        if (fileMustBeUnique()) {
+          auto const* fileSet = *fileSets.begin();
+          switch (tgt->GetPolicyStatusCMP0211()) {
+            case cmPolicies::WARN:
+              tgt->GetLocalGenerator()->IssuePolicyWarning(
+                cmPolicies::CMP0211, {},
+                cmStrCat("In target \"", tgt->GetName(), "\" the file\n  ",
+                         src, "\nalready belongs to file set \"",
+                         fileSet->GetName(), "\"."));
+              CM_FALLTHROUGH;
+            case cmPolicies::OLD:
+              break;
+            default:
+              tgt->GetLocalGenerator()->IssueMessage(
+                MessageType::FATAL_ERROR,
+                cmStrCat("In target \"", tgt->GetName(), "\" the file\n  ",
+                         src, "\nalready belongs to file set \"",
+                         fileSet->GetName(), "\"."));
+          }
         }
       }
     }
     if (!usedSources.empty()) {
       tgt->GetLocalGenerator()->GetCMakeInstance()->IssueMessage(
         MessageType::LOG,
-        std::string("Used sources for target ") + tgt->GetName() + ":\n" +
-          usedSources,
+        cmStrCat("Used sources for target ", tgt->GetName(), ":\n",
+                 usedSources),
         entry.Backtrace);
     }
   }
@@ -248,28 +227,30 @@ std::vector<BT<std::string>> cmGeneratorTarget::GetSourceFilePaths(
     this, "SOURCES", nullptr, nullptr, context,
   };
 
-  EvaluatedTargetPropertyEntries entries = EvaluateTargetPropertyEntries(
-    this, context, &dagChecker, this->SourceEntries);
+  cm::EvaluatedTargetPropertyEntries entries =
+    cm::EvaluateTargetPropertyEntries(this, context, &dagChecker,
+                                      this->SourceEntries);
 
   std::unordered_set<std::string> uniqueSrcs;
   bool contextDependentDirectSources =
-    processSources(this, entries, files, uniqueSrcs, debugSources);
+    processSources(this, config, entries, files, uniqueSrcs, debugSources);
 
   // Collect INTERFACE_SOURCES of all direct link-dependencies.
-  EvaluatedTargetPropertyEntries linkInterfaceSourcesEntries;
-  AddInterfaceEntries(this, "INTERFACE_SOURCES", context, &dagChecker,
-                      linkInterfaceSourcesEntries, IncludeRuntimeInterface::No,
-                      UseTo::Compile);
-  bool contextDependentInterfaceSources = processSources(
-    this, linkInterfaceSourcesEntries, files, uniqueSrcs, debugSources);
+  cm::EvaluatedTargetPropertyEntries linkInterfaceSourcesEntries;
+  cm::AddInterfaceEntries(this, "INTERFACE_SOURCES", context, &dagChecker,
+                          linkInterfaceSourcesEntries,
+                          cm::IncludeRuntimeInterface::No, UseTo::Compile);
+  bool contextDependentInterfaceSources =
+    processSources(this, config, linkInterfaceSourcesEntries, files,
+                   uniqueSrcs, debugSources);
 
   // Collect TARGET_OBJECTS of direct object link-dependencies.
   bool contextDependentObjects = false;
   if (this->GetType() != cmStateEnums::OBJECT_LIBRARY) {
-    EvaluatedTargetPropertyEntries linkObjectsEntries;
+    cm::EvaluatedTargetPropertyEntries linkObjectsEntries;
     AddObjectEntries(this, context, &dagChecker, linkObjectsEntries);
-    contextDependentObjects = processSources(this, linkObjectsEntries, files,
-                                             uniqueSrcs, debugSources);
+    contextDependentObjects = processSources(this, config, linkObjectsEntries,
+                                             files, uniqueSrcs, debugSources);
     // Note that for imported targets or multi-config generators supporting
     // cross-config builds the paths to the object files must be per-config,
     // so contextDependentObjects will be true here even if object libraries
@@ -277,14 +258,50 @@ std::vector<BT<std::string>> cmGeneratorTarget::GetSourceFilePaths(
   }
 
   // Collect this target's file sets.
-  EvaluatedTargetPropertyEntries fileSetEntries;
-  AddFileSetEntries(this, context, &dagChecker, fileSetEntries);
+  cmGeneratorExpressionDAGChecker fsDagChecker{
+    this, "SOURCES", nullptr, nullptr, context,
+  };
+
+  cm::EvaluatedTargetPropertyEntries fileSetEntries;
+  AddFileSetEntries(this, this->FileSets.get(), context, &fsDagChecker,
+                    fileSetEntries);
+  auto processFileSetEntry = [this, &config](cmSourceFile* sf) {
+    cmGeneratorFileSet const* fileSet = this->GetFileSetForSource(config, sf);
+    if (fileSet && fileSet->GetType() == cm::FileSetMetadata::HEADERS) {
+      sf->SetProperty("HEADER_FILE_ONLY", "TRUE");
+#if !defined(CMAKE_BOOTSTRAP)
+      cmMakefile* mf = this->Target->GetMakefile();
+      std::string const& path = sf->GetFullPath();
+      bool found = false;
+      for (auto const& sg : mf->GetSourceGroups()) {
+        if (sg->MatchChildrenFiles(path)) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        mf->GetOrCreateSourceGroup("Header Files")->AddGroupFile(path);
+      }
+#endif
+    }
+  };
   bool contextDependentFileSets =
-    processSources(this, fileSetEntries, files, uniqueSrcs, debugSources);
+    processSources(this, config, fileSetEntries, files, uniqueSrcs,
+                   debugSources, processFileSetEntry);
+
+  // Collect file sets INTERFACE_SOURCES of all direct link-dependencies.
+  cm::EvaluatedTargetPropertyEntries linkInterfaceFileSetsEntries;
+  cm::AddInterfaceFileSetsEntries(this, cm::FileSetMetadata::SOURCES,
+                                  "INTERFACE_SOURCES", context, &fsDagChecker,
+                                  linkInterfaceFileSetsEntries);
+  bool contextDependentInterfaceFileSets =
+    processSources(this, config, linkInterfaceFileSetsEntries, files,
+                   uniqueSrcs, debugSources);
 
   // Determine if sources are context-dependent or not.
   if (!contextDependentDirectSources && !contextDependentInterfaceSources &&
-      !contextDependentObjects && !contextDependentFileSets) {
+      !contextDependentObjects && !contextDependentFileSets &&
+      !contextDependentInterfaceFileSets) {
     this->SourcesAreContextDependent = Tribool::False;
   } else {
     this->SourcesAreContextDependent = Tribool::True;
@@ -383,6 +400,12 @@ void cmGeneratorTarget::ComputeKindedSources(KindedSources& files,
   cmsys::RegularExpression header_regex(CM_HEADER_REGEX);
   std::vector<cmSourceFile*> badObjLib;
 
+  cmValue const rustMainCrateRootProp =
+    this->GetProperty("Rust_MAIN_CRATE_ROOT");
+  cmSourceFile const* rustMainCrateRootSf = rustMainCrateRootProp
+    ? this->Makefile->GetOrCreateSource(rustMainCrateRootProp)
+    : nullptr;
+
   std::set<cmSourceFile*> emitted;
   for (BT<std::string> const& s : srcs) {
     // Create each source at most once.
@@ -394,11 +417,11 @@ void cmGeneratorTarget::ComputeKindedSources(KindedSources& files,
     // Compute the kind (classification) of this source file.
     SourceKind kind;
     std::string ext = cmSystemTools::LowerCase(sf->GetExtension());
-    cmFileSet const* fs = this->GetFileSetForSource(config, sf);
+    cmGeneratorFileSet const* fs = this->GetFileSetForSource(config, sf);
     if (sf->GetCustomCommand()) {
       kind = SourceKindCustomCommand;
     } else if (!this->Target->IsNormal() && !this->Target->IsImported() &&
-               fs && (fs->GetType() == "CXX_MODULES"_s)) {
+               fs && (fs->GetType() == cm::FileSetMetadata::CXX_MODULES)) {
       kind = SourceKindCxxModuleSource;
     } else if (this->Target->GetType() == cmStateEnums::UTILITY ||
                this->Target->GetType() == cmStateEnums::INTERFACE_LIBRARY
@@ -415,7 +438,28 @@ void cmGeneratorTarget::ComputeKindedSources(KindedSources& files,
     } else if (sf->GetPropertyAsBool("EXTERNAL_OBJECT")) {
       kind = SourceKindExternalObject;
     } else if (!sf->GetOrDetermineLanguage().empty()) {
-      kind = SourceKindObjectSource;
+      if (sf->GetOrDetermineLanguage() == "Rust") {
+        // NOLINTNEXTLINE(bugprone-branch-clone)
+        if (this->Target->GetType() == cmStateEnums::OBJECT_LIBRARY) {
+          // There is no main crate root for object libraries.
+          kind = SourceKindObjectSource;
+        } else if (!rustMainCrateRootSf) {
+          // We do not have a main crate root source file, we use the first
+          // Rust source file for it.
+          rustMainCrateRootSf = sf;
+          kind = SourceKindRustMainCrateRoot;
+        } else if (rustMainCrateRootSf == sf) {
+          // Current source file is the main crate root defined in the target
+          // Rust_MAIN_CRATE_ROOT property.
+          kind = SourceKindRustMainCrateRoot;
+        } else {
+          // Any other Rust source file is treated as a normal object, but will
+          // be built into a .rlib. Maybe in the future this could be changed?
+          kind = SourceKindObjectSource;
+        }
+      } else {
+        kind = SourceKindObjectSource;
+      }
     } else if (ext == "def") {
       kind = SourceKindModuleDefinition;
       if (this->GetType() == cmStateEnums::OBJECT_LIBRARY) {
@@ -509,7 +553,7 @@ cmGeneratorTarget::GetAllConfigSources(SourceKind kind) const
   return result;
 }
 
-std::set<std::string> cmGeneratorTarget::GetAllConfigCompileLanguages() const
+void cmGeneratorTarget::ComputeAllConfigCompileLanguages() const
 {
   std::set<std::string> languages;
   std::vector<AllConfigSource> const& sources = this->GetAllConfigSources();
@@ -519,5 +563,13 @@ std::set<std::string> cmGeneratorTarget::GetAllConfigCompileLanguages() const
       languages.emplace(lang);
     }
   }
-  return languages;
+  this->AllConfigCompileLanguages = languages;
+}
+
+std::set<std::string> cmGeneratorTarget::GetAllConfigCompileLanguages() const
+{
+  if (this->AllConfigCompileLanguages.empty()) {
+    this->ComputeAllConfigCompileLanguages();
+  }
+  return this->AllConfigCompileLanguages;
 }

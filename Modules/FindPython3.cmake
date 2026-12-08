@@ -7,8 +7,12 @@ FindPython3
 
 .. versionadded:: 3.12
 
-Find Python 3 interpreter, compiler and development environment (include
-directories and libraries).
+Finds Python 3 interpreter, compiler and development environment (include
+directories and libraries):
+
+.. code-block:: cmake
+
+  find_package(Python3 [<version>] [COMPONENTS <components>...] [...])
 
 .. versionadded:: 3.19
   When a version is requested, it can be specified as a simple value or as a
@@ -38,10 +42,14 @@ The following components are supported:
       `Stable Application Binary Interface <https://docs.python.org/3/c-api/stable.html>`_.
       This component is available only for version ``3.2`` and upper.
 
-* ``NumPy``: search for NumPy include directories.
-
 .. versionadded:: 3.14
-  Added the ``NumPy`` component.
+
+  * ``NumPy``: search for NumPy include directories. Specifying this component
+    imply also the components ``Interpreter`` and ``Development.Module``.
+
+  .. versionchanged:: 4.2
+    The component ``Development.Module`` is no longer implied when the policy
+    :policy:`CMP0201` is set to ``NEW``.
 
 If no ``COMPONENTS`` are specified, ``Interpreter`` is assumed.
 
@@ -89,7 +97,7 @@ for you.
 Imported Targets
 ^^^^^^^^^^^^^^^^
 
-This module defines the following :ref:`Imported Targets <Imported Targets>`:
+This module provides the following :ref:`Imported Targets`:
 
 .. versionchanged:: 3.14
   :ref:`Imported Targets <Imported Targets>` are only created when
@@ -136,17 +144,22 @@ This module defines the following :ref:`Imported Targets <Imported Targets>`:
   .. versionadded:: 3.14
 
   NumPy library for Python 3. Target defined if component ``NumPy`` is found.
+  Moreover, this target has the ``Python3::Module`` target as dependency.
+
+  .. versionchanged:: 4.2
+    This target does not have anymore the ``Python3::Module`` target as
+    dependency when the policy :policy:`CMP0201` is set to ``NEW``.
 
 Result Variables
 ^^^^^^^^^^^^^^^^
 
-This module will set the following variables in your project
+This module defines the following variables
 (see :ref:`Standard Variable Names <CMake Developer Standard Variable Names>`):
 
 ``Python3_FOUND``
-  System has the Python 3 requested components.
+  Boolean indicating whether system has the Python 3 requested components.
 ``Python3_Interpreter_FOUND``
-  System has the Python 3 interpreter.
+  Boolean indicating whether system has the Python 3 interpreter.
 ``Python3_EXECUTABLE``
   Path to the Python 3 interpreter.
 ``Python3_EXECUTABLE_DEBUG``
@@ -171,6 +184,13 @@ This module will set the following variables in your project
     * Canopy
     * IronPython
     * PyPy
+
+``Python3_FREE_THREADED``
+  .. versionadded:: 4.4
+
+  Boolean value, which is ``true`` if the python is free threaded (i.e.
+  config var ``Py_GIL_DISABLED`` has value ``1``), ``false`` otherwise.
+
 ``Python3_STDLIB``
   Standard platform independent installation directory.
 
@@ -204,11 +224,11 @@ This module will set the following variables in your project
 
   Information computed from ``importlib.machinery.EXTENSION_SUFFIXES`` if the
   COMPONENT ``Interpreter`` was specified. Otherwise, the extension is ``abi3``
-  except for ``Windows``, ``MSYS`` and ``CYGWIN`` for which this is an empty
-  string.
+  or ``abi3t`` except for ``Windows``, ``MSYS`` and ``CYGWIN`` for which this
+  is an empty string.
 
 ``Python3_Compiler_FOUND``
-  System has the Python 3 compiler.
+  Boolean indicating whether system has the Python 3 compiler.
 ``Python3_COMPILER``
   Path to the Python 3 compiler. Only offered by IronPython.
 ``Python3_COMPILER_ID``
@@ -222,23 +242,25 @@ This module will set the following variables in your project
 
 ``Python3_Development_FOUND``
 
-  System has the Python 3 development artifacts.
+  Boolean indicating whether system has the Python 3 development artifacts.
 
 ``Python3_Development.Module_FOUND``
   .. versionadded:: 3.18
 
-  System has the Python 3 development artifacts for Python module.
+  Boolean indicating whether system has the Python 3 development artifacts
+  for Python module.
 
 ``Python3_Development.SABIModule_FOUND``
   .. versionadded:: 3.26
 
-  System has the Python 3 development artifacts for Python module using the
-  Stable Application Binary Interface.
+  Boolean indicating whether system has the Python 3 development artifacts
+  for Python module using the Stable Application Binary Interface.
 
 ``Python3_Development.Embed_FOUND``
   .. versionadded:: 3.18
 
-  System has the Python 3 development artifacts for Python embedding.
+  Boolean indicating whether system has the Python 3 development artifacts
+  for Python embedding.
 
 ``Python3_INCLUDE_DIRS``
 
@@ -296,7 +318,7 @@ This module will set the following variables in your project
 ``Python3_NumPy_FOUND``
   .. versionadded:: 3.14
 
-  System has the NumPy.
+  Boolean indicating whether system has the NumPy.
 
 ``Python3_NumPy_INCLUDE_DIRS``
   .. versionadded:: 3.14
@@ -340,6 +362,10 @@ Hints
     threaded python), is added and is optional. If not specified, the value is
     ``OFF``.
 
+  .. versionadded:: 4.4.1
+    The ``pydebug`` flag is now supported on ``Windows`` systems for ``Python``
+    3.14+.
+
   Each element can be set to one of the following:
 
   * ``ON``: Corresponding flag is selected.
@@ -348,8 +374,10 @@ Hints
 
   .. note::
 
-    If ``Python3_FIND_ABI`` is not defined, any ABI, excluding the
-    ``gil_disabled`` flag, will be searched.
+    If ``Python3_FIND_ABI`` is not defined, the following default apply:
+
+      * On ``POSIX`` systems: ``ANY``, ``ANY``, ``ANY``, ``OFF``.
+      * On ``Windows`` systems: ``OFF``, ``OFF``, ``OFF``, ``OFF``.
 
   From this 4-tuple, various ABIs will be searched starting from the most
   specialized to the most general. Moreover, when ``ANY`` is specified for
@@ -363,7 +391,10 @@ Hints
     set (Python3_FIND_ABI "ON" "ANY" "ANY" "ON")
 
   The following flags combinations will be appended, in that order, to the
-  artifact names: ``tdmu``, ``tdm``, ``tdu``, and ``td``.
+  artifact names:
+
+    * On ``POSIX`` systems: ``tdmu``, ``tdm``, ``tdu``, and ``td``.
+    * On ``Windows`` systems: ``tmu_d``, ``tm_d``, ``tu_d``, and ``t_d``.
 
   And to search any possible ABIs:
 
@@ -371,18 +402,24 @@ Hints
 
     set (Python3_FIND_ABI "ANY" "ANY" "ANY" "ANY")
 
-  The following combinations, in that order, will be used: ``mu``, ``m``,
-  ``u``, ``<empty>``, ``dmu``, ``dm``, ``du``, ``d``, ``tmu``, ``tm``, ``tu``,
-  ``t``, ``tdmu``, ``tdm``, ``tdu``, and ``td``.
+  The following combinations, in that order, will be used:
+
+  * On ``POSIX`` systems: ``mu``, ``m``, ``u``, ``<empty>``, ``dmu``, ``dm``,
+    ``du``, ``d``, ``tmu``, ``tm``, ``tu``, ``t``, ``tdmu``, ``tdm``, ``tdu``,
+    and ``td``.
+  * On ``Windows`` systems: ``mu``, ``m``, ``u``, ``<empty>``, ``mu_d``,
+    ``m_d``, ``u_d``, ``_d``, ``tmu``, ``tm``, ``tu``, ``t``, ``tmu_d``, ``tm_d``,
+    ``tu_d``, and ``t_d``.
 
   .. note::
 
-    This hint is useful only on ``POSIX`` systems except for the
-    ``gil_disabled`` flag. So, on ``Windows`` systems,
-    when ``Python_FIND_ABI`` is defined, ``Python`` distributions from
-    `python.org <https://www.python.org/>`_ will be found only if the value for
-    each flag is ``OFF`` or ``ANY`` except for the fourth one
-    (``gil_disabled``).
+    This hint is fully usable on ``POSIX`` systems. On ``Windows`` systems,
+    only the ``gil_disabled`` and ``pydebug`` flags are supported. Moreover,
+    the ``pydebug`` flag is only supported for ``Python`` 3.14+. So, on
+    ``Windows`` systems, when ``Python3_FIND_ABI`` is defined, ``Python``
+    distributions from `python.org <https://www.python.org/>`_ will be found
+    only if the value for the flags ``pymalloc`` and ``unicode`` is ``OFF`` or
+    ``ANY``.
 
 ``Python3_FIND_STRATEGY``
   .. versionadded:: 3.15
@@ -634,6 +671,12 @@ If the library type is not specified, ``MODULE`` is assumed.
   version should be, at least, ``3.2`` which is the version where the
   `Stable Application Binary Interface <https://docs.python.org/3/c-api/stable.html>`_
   was introduced. Specifying only major version ``3`` is equivalent to ``3.2``.
+
+.. versionchanged:: 4.4
+  When ``USE_SABI`` is specified, if ``Python3_FREE_THREADED`` is ``true`` and
+  Python version is ``3.15`` or upper, ``Py_TARGET_ABI3T`` preprocessor
+  definition will be defined rather than ``Py_LIMITED_API`` (see :pep:`803` for
+  more details).
 
   When option ``WITH_SOABI`` is also specified,  the module suffix will include
   the ``Python3_SOSABI`` value, if any.

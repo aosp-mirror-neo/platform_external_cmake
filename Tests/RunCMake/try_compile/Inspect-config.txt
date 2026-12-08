@@ -15,10 +15,10 @@ events:(
   -
     kind: "try_compile-v1"
     backtrace:
-      - "[^"]*/Modules/CMakeDetermineCompilerABI.cmake:[0-9]+ \(try_compile\)"
-      - "[^"]*/Modules/CMakeTestCCompiler.cmake:[0-9]+ \(CMAKE_DETERMINE_COMPILER_ABI\)"
-      - "Inspect.cmake:[0-9]+ \(enable_language\)"
-      - "CMakeLists.txt:[0-9]+ \(include\)"
+      - "[^"]*/Modules/CMakeDetermineCompilerABI\.cmake:[0-9]+ \(try_compile\)"
+      - "[^"]*/Modules/CMakeTestCCompiler\.cmake:[0-9]+ \(CMAKE_DETERMINE_COMPILER_ABI\)"
+      - "Inspect\.cmake:[0-9]+ \(enable_language\)"
+      - "CMakeLists\.txt:[0-9]+ \(include\)"
     checks:
       - "Detecting C compiler ABI info"
     directories:
@@ -29,7 +29,7 @@ events:(
 ]*)+
     buildResult:
       variable: "CMAKE_C_ABI_COMPILED"
-      cached: true
+      cached: false
       stdout: \|.*
       exitCode: 0(
 +  -
@@ -46,10 +46,10 @@ events:(
   -
     kind: "try_compile-v1"
     backtrace:
-      - "[^"]*/Modules/CMakeDetermineCompilerABI.cmake:[0-9]+ \(try_compile\)"
-      - "[^"]*/Modules/CMakeTestCXXCompiler.cmake:[0-9]+ \(CMAKE_DETERMINE_COMPILER_ABI\)"
-      - "Inspect.cmake:[0-9]+ \(enable_language\)"
-      - "CMakeLists.txt:[0-9]+ \(include\)"
+      - "[^"]*/Modules/CMakeDetermineCompilerABI\.cmake:[0-9]+ \(try_compile\)"
+      - "[^"]*/Modules/CMakeTestCXXCompiler\.cmake:[0-9]+ \(CMAKE_DETERMINE_COMPILER_ABI\)"
+      - "Inspect\.cmake:[0-9]+ \(enable_language\)"
+      - "CMakeLists\.txt:[0-9]+ \(include\)"
     checks:
       - "Detecting CXX compiler ABI info"
     directories:
@@ -60,7 +60,7 @@ events:(
 ]*)+
     buildResult:
       variable: "CMAKE_CXX_ABI_COMPILED"
-      cached: true
+      cached: false
       stdout: \|.*
       exitCode: 0(
 +  -
@@ -69,5 +69,9 @@ events:(
       - "[^"]+")+
     message: \|(
 +      [^
-]*)*)*
+]*)*|
++  -
+    kind: "find-v1"(
+    [^
+]*)+)*
 \.\.\.$

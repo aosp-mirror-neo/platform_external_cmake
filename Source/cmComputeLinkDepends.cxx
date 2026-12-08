@@ -8,7 +8,6 @@
 #include <cstdio>
 #include <iterator>
 #include <sstream>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 
@@ -19,6 +18,7 @@
 #include "cmsys/RegularExpression.hxx"
 
 #include "cmComputeComponentGraph.h"
+#include "cmDiagnostics.h"
 #include "cmGenExContext.h"
 #include "cmGeneratorExpression.h"
 #include "cmGeneratorExpressionDAGChecker.h"
@@ -363,11 +363,10 @@ public:
         if (!makefile->GetCMakeInstance()->GetIsInTryCompile() &&
             makefile->PolicyOptionalWarningEnabled(
               "CMAKE_POLICY_WARNING_CMP0156")) {
-          makefile->GetCMakeInstance()->IssueMessage(
-            MessageType::AUTHOR_WARNING,
-            cmStrCat(cmPolicies::GetPolicyWarning(cmPolicies::CMP0156),
-                     "\nSince the policy is not set, legacy libraries "
-                     "de-duplication strategy will be applied."),
+          makefile->IssuePolicyWarning(
+            cmPolicies::CMP0156, {},
+            "Since the policy is not set, legacy libraries "
+            "de-duplication strategy will be applied."_s,
             target->GetBacktrace());
         }
         CM_FALLTHROUGH;
@@ -380,12 +379,10 @@ public:
             !makefile->GetCMakeInstance()->GetIsInTryCompile() &&
             makefile->PolicyOptionalWarningEnabled(
               "CMAKE_POLICY_WARNING_CMP0179")) {
-          makefile->GetCMakeInstance()->IssueMessage(
-            MessageType::AUTHOR_WARNING,
-            cmStrCat(cmPolicies::GetPolicyWarning(cmPolicies::CMP0179),
-                     "\nSince the policy is not set, static libraries "
-                     "de-duplication will keep the last occurrence of the "
-                     "static libraries."),
+          makefile->IssuePolicyWarning(
+            cmPolicies::CMP0179, {},
+            "Since the policy is not set, static libraries de-duplication "
+            "will keep the last occurrence of the static libraries."_s,
             target->GetBacktrace());
         }
 
@@ -772,7 +769,7 @@ cmComputeLinkDepends::AllocateLinkEntry(cmLinkItem const& item)
 }
 
 std::pair<size_t, bool> cmComputeLinkDepends::AddLinkEntry(
-  cmLinkItem const& item, cm::optional<size_t> const& groupIndex)
+  cmLinkItem const& item, cm::optional<size_t> groupIndex)
 {
   // Allocate a spot for the item entry.
   auto lei = this->AllocateLinkEntry(item);
@@ -943,7 +940,7 @@ void cmComputeLinkDepends::HandleSharedDependency(SharedDepEntry const& dep)
 }
 
 void cmComputeLinkDepends::AddVarLinkEntries(
-  cm::optional<size_t> const& depender_index, char const* value)
+  cm::optional<size_t> depender_index, char const* value)
 {
   // This is called to add the dependencies named by
   // <item>_LIB_DEPENDS.  The variable contains a semicolon-separated
@@ -1013,8 +1010,8 @@ void cmComputeLinkDepends::AddDirectLinkEntries()
 }
 
 template <typename T>
-void cmComputeLinkDepends::AddLinkEntries(
-  cm::optional<size_t> const& depender_index, std::vector<T> const& libs)
+void cmComputeLinkDepends::AddLinkEntries(cm::optional<size_t> depender_index,
+                                          std::vector<T> const& libs)
 {
   // Track inferred dependency sets implied by this list.
   std::map<size_t, DependSet> dependSets;
@@ -1038,8 +1035,8 @@ void cmComputeLinkDepends::AddLinkEntries(
       if (depender.Target && depender.Target->IsImported() &&
           !IsFeatureSupported(this->Makefile, this->LinkLanguage,
                               item.Feature)) {
-        this->CMakeInstance->IssueMessage(
-          MessageType::AUTHOR_ERROR,
+        this->CMakeInstance->IssueDiagnostic(
+          cmDiagnostics::CMD_AUTHOR,
           cmStrCat("The 'IMPORTED' target '", depender.Target->GetName(),
                    "' uses the generator-expression '$<LINK_LIBRARY>' with "
                    "the feature '",
@@ -1089,8 +1086,8 @@ void cmComputeLinkDepends::AddLinkEntries(
       if (depender.Target && depender.Target->IsImported() &&
           !IsGroupFeatureSupported(this->Makefile, this->LinkLanguage,
                                    groupFeature)) {
-        this->CMakeInstance->IssueMessage(
-          MessageType::AUTHOR_ERROR,
+        this->CMakeInstance->IssueDiagnostic(
+          cmDiagnostics::CMD_AUTHOR,
           cmStrCat("The 'IMPORTED' target '", depender.Target->GetName(),
                    "' uses the generator-expression '$<LINK_GROUP>' with "
                    "the feature '",
@@ -1118,8 +1115,8 @@ void cmComputeLinkDepends::AddLinkEntries(
            cmStateEnums::TargetType::INTERFACE_LIBRARY)) {
       supportedItem = false;
       auto const& groupFeature = this->EntryList[group->first].Feature;
-      this->CMakeInstance->IssueMessage(
-        MessageType::AUTHOR_WARNING,
+      this->CMakeInstance->IssueDiagnostic(
+        cmDiagnostics::CMD_AUTHOR,
         cmStrCat(
           "The feature '", groupFeature,
           "', specified as part of a generator-expression "
@@ -1138,8 +1135,8 @@ void cmComputeLinkDepends::AddLinkEntries(
       if (featureAttributes.LibraryTypes.find(entry.Target->GetType()) ==
           featureAttributes.LibraryTypes.end()) {
         supportedItem = false;
-        this->CMakeInstance->IssueMessage(
-          MessageType::AUTHOR_WARNING,
+        this->CMakeInstance->IssueDiagnostic(
+          cmDiagnostics::CMD_AUTHOR,
           cmStrCat("The feature '", itemFeature,
                    "', specified as part of a generator-expression "
                    "'$<LINK_LIBRARY:",
@@ -1298,7 +1295,7 @@ void cmComputeLinkDepends::AddLinkObjects(std::vector<cmLinkItem> const& objs)
 }
 
 cmLinkItem cmComputeLinkDepends::ResolveLinkItem(
-  cm::optional<size_t> const& depender_index, std::string const& name)
+  cm::optional<size_t> depender_index, std::string const& name)
 {
   // Look for a target in the scope of the depender.
   cmGeneratorTarget const* from = this->Target;

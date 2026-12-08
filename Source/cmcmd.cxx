@@ -5,9 +5,11 @@
 #include <functional>
 #include <iomanip>
 #include <iterator>
+#include <limits>
 
 #include <cm/optional>
 #include <cmext/algorithm>
+#include <cmext/string_view>
 
 #include <cm3p/uv.h>
 #include <fcntl.h>
@@ -15,6 +17,8 @@
 #include "cmCommandLineArgument.h"
 #include "cmCryptoHash.h"
 #include "cmDuration.h"
+#include "cmEnvironment.h"
+#include "cmGeneratedFileStream.h"
 #include "cmGlobalGenerator.h"
 #include "cmList.h"
 #include "cmLocalGenerator.h"
@@ -59,6 +63,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -85,19 +90,35 @@ int cmcmd_cmake_module_compile_db(
   std::vector<std::string>::const_iterator argBeg,
   std::vector<std::string>::const_iterator argEnd);
 
+std::ostream& operator<<(
+  std::ostream& stream,
+  std::function<std::ostream&(std::ostream&)> const& func)
+{
+  return func(stream);
+}
+
 namespace {
 // ATTENTION If you add new commands, change here,
 // and in `cmakemain.cxx` in the options table
 char const* const HELP_AVAILABLE_COMMANDS = R"(Available commands:
+  bin2c                     - Turn a binary file into a C array
   capabilities              - Report capabilities built into cmake in JSON format
   cat [--] <files>...       - concat the files and print them to the standard output
   chdir dir cmd [args...]   - run command in a given directory
   compare_files [--ignore-eol] file1 file2
-                              - check if file1 is same as file2
-  copy <file>... destination  - copy files to destination (either file or directory)
-  copy_directory <dir>... destination   - copy content of <dir>... directories to 'destination' directory
-  copy_directory_if_different <dir>... destination   - copy changed content of <dir>... directories to 'destination' directory
-  copy_if_different <file>... destination  - copy files if it has changed
+                            - check if file1 is same as file2
+  copy <file>... destination | -t <destination> <file>...
+                            - copy files to destination (either file or directory)
+  copy_directory <dir>... destination | -t <destination> <dir>...
+                            - copy content of <dir>... directories to 'destination' directory
+  copy_directory_if_different <dir>... destination | -t <destination> <dir>...
+                            - copy changed content of <dir>... directories to 'destination' directory
+  copy_directory_if_newer <dir>... destination | -t <destination> <dir>...
+                            - copy newer content of <dir>... directories to 'destination' directory
+  copy_if_different <file>... destination | -t <destination> <file>...
+                            - copy files if source has changed
+  copy_if_newer <file>... destination | -t <destination> <file>...
+                            - copy files if source is newer than destination
   echo [<string>...]        - displays arguments as text
   echo_append [<string>...] - displays arguments as text but no new line
   env [--unset=NAME ...] [NAME=VALUE ...] [--] <command> [<arg>...]
@@ -178,7 +199,7 @@ bool cmTarFilesFrom(std::string const& file, std::vector<std::string>& files)
     }
     if (cmHasLiteralPrefix(line, "--add-file=")) {
       files.push_back(line.substr(11));
-    } else if (cmHasLiteralPrefix(line, "-")) {
+    } else if (cmHasPrefix(line, '-')) {
       cmSystemTools::Error(cmStrCat("-E tar --files-from='", file,
                                     "' file invalid line:\n", line, '\n'));
       return false;
@@ -189,7 +210,7 @@ bool cmTarFilesFrom(std::string const& file, std::vector<std::string>& files)
   return true;
 }
 
-void cmCatFile(std::string const& fileToAppend)
+void cmCatFile(cm::optional<std::string> fileToAppend)
 {
 #ifdef _WIN32
   _setmode(fileno(stdin), _O_BINARY);
@@ -197,8 +218,8 @@ void cmCatFile(std::string const& fileToAppend)
 #endif
   std::streambuf* buf = std::cin.rdbuf();
   cmsys::ifstream source;
-  if (fileToAppend != "-") {
-    source.open(fileToAppend.c_str(), (std::ios::binary | std::ios::in));
+  if (fileToAppend.has_value()) {
+    source.open(fileToAppend->c_str(), (std::ios::binary | std::ios::in));
     buf = source.rdbuf();
   }
   std::cout << buf;
@@ -327,6 +348,7 @@ int CLCompileAndDependencies(std::vector<std::string> const& args)
 #endif
 
 int HandleIWYU(std::string const& runCmd, std::string const& /* sourceFile */,
+               std::string const& /*objectFile*/,
                std::vector<std::string> const& orig_cmd)
 {
   // Construct the iwyu command line by taking what was given
@@ -359,6 +381,7 @@ int HandleIWYU(std::string const& runCmd, std::string const& /* sourceFile */,
 }
 
 int HandleTidy(std::string const& runCmd, std::string const& sourceFile,
+               std::string const& /*objectFile*/,
                std::vector<std::string> const& orig_cmd)
 {
   cmList tidy_cmd{ runCmd, cmList::EmptyElements::Yes };
@@ -406,7 +429,83 @@ int HandleTidy(std::string const& runCmd, std::string const& sourceFile,
   return ret;
 }
 
+int HandlePVSStudio(std::string const& runCmd, std::string const& sourceFile,
+                    std::string const& objectFile,
+                    std::vector<std::string> const& orig_cmd)
+{
+  cmList pvsCmd{ runCmd, cmList::EmptyElements::Yes };
+  std::string logFile = cmStrCat(objectFile, "-pvs.log");
+  std::string errFile = cmStrCat(objectFile, "-pvs.err");
+  pvsCmd.reserve(pvsCmd.size() + 5 + orig_cmd.size());
+  pvsCmd.emplace_back("--source-file");
+  pvsCmd.emplace_back(sourceFile);
+  pvsCmd.emplace_back("--output-file");
+  pvsCmd.emplace_back(logFile);
+  pvsCmd.emplace_back("--cl-params");
+  for (size_t i = 1; i < orig_cmd.size(); ++i) {
+    pvsCmd.emplace_back(orig_cmd[i]);
+  }
+  int ret;
+  std::string stdOut;
+  std::string stdErr;
+
+  // Run the PVS command line.  Capture its stdout and hide its stderr.
+  if (!cmSystemTools::RunSingleCommand(pvsCmd, &stdOut, &stdErr, &ret, nullptr,
+                                       cmSystemTools::OUTPUT_NONE)) {
+    std::cerr << "Error running '" << pvsCmd[0] << "': " << stdErr << '\n';
+    return 1;
+  }
+  if (ret != 0) {
+    if (ret == 7 && !cmSystemTools::FileExists(logFile)) {
+      return 0; // Analyzer generated no output from source
+    }
+    std::cout << stdOut;
+    std::cerr << stdErr;
+    return ret;
+  }
+
+  // Find the plog-converter tool
+#ifdef _WIN32
+  std::string plogConvertName = "HtmlGenerator.exe";
+#else
+  std::string plogConvertName = "plog-converter";
+#endif
+  std::string plogConvert = cmStrCat(
+    cmSystemTools::GetFilenamePath(pvsCmd.front()), '/', plogConvertName);
+  if (!cmSystemTools::FileIsExecutable(plogConvert)) {
+    plogConvert = cmSystemTools::FindProgram(plogConvertName);
+  }
+  if (plogConvert.empty()) {
+    std::cerr << "Could not find " << plogConvertName << std::endl;
+    return 1;
+  }
+
+  // Run the plog-converter tool
+  std::vector<std::string> plogCmd{ plogConvert, "-t",    "errorfile",
+                                    "-o",        errFile, logFile };
+  if (!cmSystemTools::RunSingleCommand(plogCmd, &stdOut, &stdErr, &ret,
+                                       nullptr, cmSystemTools::OUTPUT_NONE)) {
+    std::cerr << "Error running '" << plogCmd[0] << "': " << stdErr << '\n';
+    return 1;
+  }
+
+  // Show error messages from plog-converter output
+  if (stdOut.find("Total messages 0") == std::string::npos) {
+    cmsys::ifstream errFileStream(errFile.c_str());
+    // output always begins with a Help message
+    errFileStream.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    std::cerr << errFileStream.rdbuf();
+  }
+  cmSystemTools::RemoveFile(logFile);
+
+  if (ret != 0) {
+    std::cerr << stdErr;
+  }
+  return ret;
+}
+
 int HandleLWYU(std::string const& runCmd, std::string const& sourceFile,
+               std::string const& /*objectFile*/,
                std::vector<std::string> const&)
 {
   // Construct the ldd -r -u (link what you use lwyu) command line
@@ -436,6 +535,7 @@ int HandleLWYU(std::string const& runCmd, std::string const& sourceFile,
 }
 
 int HandleCppLint(std::string const& runCmd, std::string const& sourceFile,
+                  std::string const& /*objectFile*/,
                   std::vector<std::string> const&)
 {
   // Construct the cpplint command line.
@@ -463,6 +563,7 @@ int HandleCppLint(std::string const& runCmd, std::string const& sourceFile,
 }
 
 int HandleCppCheck(std::string const& runCmd, std::string const& sourceFile,
+                   std::string const& /*objectFile*/,
                    std::vector<std::string> const& orig_cmd)
 {
   // Construct the cpplint command line.
@@ -517,6 +618,7 @@ int HandleCppCheck(std::string const& runCmd, std::string const& sourceFile,
 }
 
 int HandleIcstat(std::string const& runCmd, std::string const& sourceFile,
+                 std::string const& /*objectFile*/,
                  std::vector<std::string> const& orig_cmd)
 {
   // Construct the IAR C-STAT command line.
@@ -537,13 +639,16 @@ int HandleIcstat(std::string const& runCmd, std::string const& sourceFile,
 
   // Create the default manifest ruleset file when not found
   if (!cmSystemTools::FileExists("cstat_sel_checks.txt")) {
-    std::string ichecks_cmd = cmSystemTools::GetFilenamePath(orig_cmd[0]);
-    ichecks_cmd = cmStrCat(ichecks_cmd, "/ichecks --default stdchecks");
+    std::vector<std::string> ichecks_cmd;
+    ichecks_cmd.emplace_back(
+      cmStrCat(cmSystemTools::GetFilenamePath(orig_cmd[0]), "/ichecks"));
+    ichecks_cmd.emplace_back("--default");
+    ichecks_cmd.emplace_back("stdchecks");
     if (!cmSystemTools::RunSingleCommand(ichecks_cmd, &stdOut, &stdErr, &ret,
                                          nullptr,
                                          cmSystemTools::OUTPUT_NONE)) {
-      std::cerr << "Error generating default manifest file '" << ichecks_cmd
-                << "'. " << stdOut << '\n';
+      std::cerr << "Error generating default manifest file '" << ichecks_cmd[0]
+                << "': " << stdOut << '\n';
       return 1;
     }
   }
@@ -566,6 +671,7 @@ int HandleIcstat(std::string const& runCmd, std::string const& sourceFile,
 }
 
 using CoCompileHandler = int (*)(std::string const&, std::string const&,
+                                 std::string const&,
                                  std::vector<std::string> const&);
 
 struct CoCompiler
@@ -575,21 +681,229 @@ struct CoCompiler
   bool NoOriginalCommand;
 };
 
-std::array<CoCompiler, 6> const CoCompilers = {
-  { // Table of options and handlers.
-    { "--cppcheck=", HandleCppCheck, false },
-    { "--cpplint=", HandleCppLint, false },
-    { "--icstat=", HandleIcstat, false },
-    { "--iwyu=", HandleIWYU, false },
-    { "--lwyu=", HandleLWYU, true },
-    { "--tidy=", HandleTidy, false } }
-};
+std::array<CoCompiler, 7> const CoCompilers = { {
+  // Table of options and handlers.
+  { "--cppcheck=", HandleCppCheck, false },
+  { "--cpplint=", HandleCppLint, false },
+  { "--icstat=", HandleIcstat, false },
+  { "--iwyu=", HandleIWYU, false },
+  { "--lwyu=", HandleLWYU, true },
+  { "--pvs-studio=", HandlePVSStudio, false },
+  { "--tidy=", HandleTidy, false },
+} };
 
 struct CoCompileJob
 {
   std::string Command;
   CoCompileHandler Handler;
 };
+
+struct Bin2CTemplateFile
+{
+  std::istream* TemplateStream;
+  cm::string_view ArrayPlaceholder;
+  cm::string_view LengthPlaceholder;
+};
+
+enum class Bin2CBase
+{
+  Hex,
+  Decimal,
+};
+
+std::size_t const BIN2C_BUFFER_SIZE = 16384;
+std::size_t const BIN2C_ROW_WIDTH = 32;
+
+inline std::size_t Bin2CColumnPosHex(std::size_t column)
+{
+  return cmStrLen(" ") + column * cmStrLen(" 0x__,");
+}
+
+inline std::size_t Bin2CColumnPosDecimal(std::size_t column)
+{
+  return cmStrLen(" ") + column * cmStrLen("____,");
+}
+
+inline char Bin2CDigit(unsigned char byte, int place)
+{
+  return '0' + static_cast<char>((byte / place) % 10);
+}
+
+inline void Bin2CPrintCharToBuffer(bool printSigned, Bin2CBase base,
+                                   std::string& line, unsigned char byte,
+                                   std::uint64_t pos)
+{
+  static char const hextable[] = "0123456789ABCDEF";
+  bool neg = false;
+  if (printSigned && byte & 0x80) {
+    neg = true;
+    byte = ~byte + 1;
+  }
+  switch (base) {
+    case Bin2CBase::Hex:
+      if (printSigned) {
+        line[Bin2CColumnPosHex(pos % BIN2C_ROW_WIDTH)] = neg ? '-' : ' ';
+      }
+      line[Bin2CColumnPosHex(pos % BIN2C_ROW_WIDTH) + cmStrLen(" 0x")] =
+        hextable[byte >> 4];
+      line[Bin2CColumnPosHex(pos % BIN2C_ROW_WIDTH) + cmStrLen(" 0x_")] =
+        hextable[byte & 0xF];
+      break;
+    case Bin2CBase::Decimal:
+      std::size_t negOffset = byte >= 100 ? cmStrLen("")
+        : byte >= 10                      ? cmStrLen("_")
+                                          : cmStrLen("__");
+      for (std::size_t i = cmStrLen(""); i < negOffset; i++) {
+        line[Bin2CColumnPosDecimal(pos % BIN2C_ROW_WIDTH) + i] = ' ';
+      }
+      line[Bin2CColumnPosDecimal(pos % BIN2C_ROW_WIDTH) + negOffset] =
+        neg ? '-' : ' ';
+      if (byte >= 100) {
+        line[Bin2CColumnPosDecimal(pos % BIN2C_ROW_WIDTH) + cmStrLen("_")] =
+          Bin2CDigit(byte, 100);
+      }
+      if (byte >= 10) {
+        line[Bin2CColumnPosDecimal(pos % BIN2C_ROW_WIDTH) + cmStrLen("__")] =
+          Bin2CDigit(byte, 10);
+      }
+      line[Bin2CColumnPosDecimal(pos % BIN2C_ROW_WIDTH) + cmStrLen("___")] =
+        Bin2CDigit(byte, 1);
+      break;
+  }
+}
+
+void Bin2CPrintChar(std::ostream& sout, bool printSigned, Bin2CBase base,
+                    bool printFirstNewline, std::string& line,
+                    unsigned char byte, std::uint64_t& pos, bool& any)
+{
+  if (!any) {
+    if (printFirstNewline) {
+      sout << "\n";
+    }
+  } else if (pos % BIN2C_ROW_WIDTH == 0) {
+    sout << line;
+  }
+  Bin2CPrintCharToBuffer(printSigned, base, line, byte, pos);
+  any = true;
+  pos++;
+}
+
+std::function<std::ostream&(std::ostream& sout)> Bin2CPrintChars(
+  std::istream& sin, bool printTrailingComma, bool printSigned, Bin2CBase base,
+  bool printFirstNewline, std::uint64_t* length = nullptr)
+{
+  return [&sin, printTrailingComma, printSigned, base, printFirstNewline,
+          length](std::ostream& sout) -> std::ostream& {
+    // Construct a line buffer and modify the characters within it. This is
+    // an order of magnitude faster than `sout <<`-ing everything.
+    std::string line = " ";
+    line.reserve(
+      cmStrLen(" ") +
+      (base == Bin2CBase::Hex ? cmStrLen(" 0x__,") : cmStrLen("____,")) *
+        BIN2C_ROW_WIDTH +
+      cmStrLen("\n"));
+    for (std::size_t i = 0; i < BIN2C_ROW_WIDTH; i++) {
+      line = cmStrCat(line, base == Bin2CBase::Hex ? " 0x__," : "____,");
+    }
+    line = cmStrCat(line, '\n');
+
+    bool any = false;
+    std::uint64_t pos = 0;
+    std::size_t readSize;
+    std::vector<std::uint8_t> buffer(BIN2C_BUFFER_SIZE);
+    do {
+      sin.read(reinterpret_cast<char*>(buffer.data()), BIN2C_BUFFER_SIZE);
+      readSize = sin.gcount();
+      for (std::size_t i = 0; i < readSize; i++) {
+        Bin2CPrintChar(sout, printSigned, base, printFirstNewline, line,
+                       buffer[i], pos, any);
+      }
+    } while (readSize >= BIN2C_BUFFER_SIZE);
+    if (any) {
+      std::size_t column = pos % BIN2C_ROW_WIDTH;
+      if (column == 0) {
+        column = BIN2C_ROW_WIDTH;
+      }
+      sout << line.substr(0,
+                          (base == Bin2CBase::Hex
+                             ? Bin2CColumnPosHex(column)
+                             : Bin2CColumnPosDecimal(column)) -
+                            cmStrLen(","))
+           << (printTrailingComma ? ",\n" : "\n");
+    }
+
+    if (length) {
+      *length = pos;
+    }
+    return sout;
+  };
+}
+
+bool Bin2CFromTemplateFile(std::ostream& sout, std::istream& sin,
+                           Bin2CTemplateFile& templateFile,
+                           bool printTrailingComma, bool printSigned,
+                           Bin2CBase base)
+{
+  cm::optional<std::uint64_t> length;
+  std::string line;
+
+  bool hasNewline;
+  while (cmSystemTools::GetLineFromStream(*templateFile.TemplateStream, line,
+                                          &hasNewline)) {
+    cm::optional<std::size_t> at;
+    for (std::size_t i = 0; i < line.length(); i++) {
+      if (line[i] == '@') {
+        if (at) {
+          cm::string_view variableName{ &line[*at + 1], i - (*at + 1) };
+          at.reset();
+          if (variableName == templateFile.ArrayPlaceholder) {
+            if (length) {
+              std::cerr << "Cannot print array twice\n";
+              return false;
+            }
+            length.emplace();
+            sout << Bin2CPrintChars(sin, printTrailingComma, printSigned, base,
+                                    true, &*length);
+          } else if (variableName == templateFile.LengthPlaceholder) {
+            if (!length) {
+              std::cerr << "Cannot print length before array\n";
+              return false;
+            }
+            sout << *length;
+          } else {
+            sout << '@' << variableName;
+            at = i; // Allow for `@` outside of placeholder expansion
+          }
+        } else {
+          at = i;
+        }
+      } else if (!at) {
+        sout << line[i];
+      }
+    }
+    if (at) {
+      sout << &line[*at];
+    }
+    if (hasNewline) {
+      sout << '\n';
+    }
+  }
+
+  return true;
+}
+
+bool Bin2C(std::ostream& sout, std::istream& sin,
+           cm::optional<Bin2CTemplateFile>& templateFile,
+           bool printTrailingComma, bool printSigned, Bin2CBase base)
+{
+  if (templateFile) {
+    return Bin2CFromTemplateFile(sout, sin, *templateFile, printTrailingComma,
+                                 printSigned, base);
+  }
+
+  sout << Bin2CPrintChars(sin, printTrailingComma, printSigned, base, false);
+  return true;
+}
 }
 
 // called when args[0] == "__run_co_compile"
@@ -597,6 +911,7 @@ int cmcmd::HandleCoCompileCommands(std::vector<std::string> const& args)
 {
   std::vector<CoCompileJob> jobs;
   std::string sourceFile; // store --source=
+  std::string objectFile; // store --object=
   cmList launchers;       // store --launcher=
 
   // Default is to run the original command found after -- if the option
@@ -631,6 +946,8 @@ int cmcmd::HandleCoCompileCommands(std::vector<std::string> const& args)
           sourceFile = arg.substr(9);
         } else if (cmHasLiteralPrefix(arg, "--launcher=")) {
           launchers.append(arg.substr(11), cmList::EmptyElements::Yes);
+        } else if (cmHasLiteralPrefix(arg, "--object=")) {
+          objectFile = arg.substr(9);
         } else {
           // if it was not a co-compiler or --source/--launcher then error
           std::cerr << "__run_co_compile given unknown argument: " << arg
@@ -658,7 +975,7 @@ int cmcmd::HandleCoCompileCommands(std::vector<std::string> const& args)
 
   for (CoCompileJob const& job : jobs) {
     // call the command handler here
-    int ret = job.Handler(job.Command, sourceFile, orig_cmd);
+    int ret = job.Handler(job.Command, sourceFile, objectFile, orig_cmd);
 
     // if the command returns non-zero then return and fail.
     // for commands that do not want to break the build, they should return
@@ -695,8 +1012,26 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
 {
   // IF YOU ADD A NEW COMMAND, DOCUMENT IT ABOVE and in cmakemain.cxx
   if (args.size() > 1) {
-    // Copy file
-    if (args[1] == "copy" && args.size() > 3) {
+    // Copy file, copy file if different, copy file if newer.
+    if ((args[1] == "copy" || args[1] == "copy_if_different" ||
+         args[1] == "copy_if_newer") &&
+        args.size() > 3) {
+      using CopyFn = cmsys::SystemTools::CopyStatus (*)(std::string const&,
+                                                        std::string const&);
+      CopyFn copyFn;
+      std::string copyErrPrefix;
+      if (args[1] == "copy") {
+        copyFn = cmSystemTools::CopyFileAlways;
+        copyErrPrefix = "Error copying file";
+      } else if (args[1] == "copy_if_different") {
+        copyFn = cmSystemTools::CopyFileIfDifferent;
+        copyErrPrefix = "Error copying file (if different) from";
+      } else {
+        copyFn = cmSystemTools::CopyFileIfNewer;
+        copyErrPrefix = "Error copying file (if newer) from";
+      }
+      std::string const& cmdName = args[1];
+
       using CommandArgument =
         cmCommandLineArgument<bool(std::string const& value)>;
 
@@ -731,14 +1066,14 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
         files.pop_back();
       }
       if (targetArg && (!cmSystemTools::FileIsDirectory(*targetArg))) {
-        std::cerr << "Error: Target (for copy command) \"" << *targetArg
-                  << "\" is not a directory.\n";
+        std::cerr << "Error: Target (for " << cmdName << " command) \""
+                  << *targetArg << "\" is not a directory.\n";
         return 1;
       }
       if (!targetArg) {
         if (files.size() < 2) {
-          std::cerr
-            << "Error: No files or target specified (for copy command).\n";
+          std::cerr << "Error: No files or target specified (for " << cmdName
+                    << " command).\n";
           return 1;
         }
         targetArg = files.back();
@@ -747,31 +1082,10 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
       // If error occurs we want to continue copying next files.
       bool return_value = false;
       for (auto const& file : files) {
-        if (!cmsys::SystemTools::CopyFileAlways(file, *targetArg)) {
-          std::cerr << "Error copying file \"" << file << "\" to \""
-                    << *targetArg << "\".\n";
-          return_value = true;
-        }
-      }
-      return return_value;
-    }
-
-    // Copy file if different.
-    if (args[1] == "copy_if_different" && args.size() > 3) {
-      // If multiple source files specified,
-      // then destination must be directory
-      if ((args.size() > 4) &&
-          (!cmSystemTools::FileIsDirectory(args.back()))) {
-        std::cerr << "Error: Target (for copy_if_different command) \""
-                  << args.back() << "\" is not a directory.\n";
-        return 1;
-      }
-      // If error occurs we want to continue copying next files.
-      bool return_value = false;
-      for (auto const& arg : cmMakeRange(args).advance(2).retreat(1)) {
-        if (!cmSystemTools::CopyFileIfDifferent(arg, args.back())) {
-          std::cerr << "Error copying file (if different) from \"" << arg
-                    << "\" to \"" << args.back() << "\".\n";
+        cmsys::SystemTools::CopyStatus const status = copyFn(file, *targetArg);
+        if (!status) {
+          std::cerr << copyErrPrefix << " \"" << file << "\" to \""
+                    << *targetArg << "\": " << status.GetString() << '\n';
           return_value = true;
         }
       }
@@ -779,16 +1093,67 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
     }
 
     // Copy directory contents
-    if ((args[1] == "copy_directory" ||
-         args[1] == "copy_directory_if_different") &&
-        args.size() > 3) {
+    if (args[1] == "copy_directory" ||
+        args[1] == "copy_directory_if_different" ||
+        args[1] == "copy_directory_if_newer") {
+      cmsys::SystemTools::CopyWhen when = cmsys::SystemTools::CopyWhen::Always;
+      if (args[1] == "copy_directory_if_different") {
+        when = cmsys::SystemTools::CopyWhen::OnlyIfDifferent;
+      } else if (args[1] == "copy_directory_if_newer") {
+        when = cmsys::SystemTools::CopyWhen::OnlyIfNewer;
+      }
+      std::string const& cmdName = args[1];
+
+      using CommandArgument =
+        cmCommandLineArgument<bool(std::string const& value)>;
+
+      cm::optional<std::string> targetArg;
+      std::vector<CommandArgument> argParsers{
+        { "-t", CommandArgument::Values::One,
+          CommandArgument::setToValue(targetArg) },
+      };
+
+      std::vector<std::string> dirs;
+      for (decltype(args.size()) i = 2; i < args.size(); i++) {
+        std::string const& arg = args[i];
+        bool matched = false;
+        for (auto const& m : argParsers) {
+          if (m.matches(arg)) {
+            matched = true;
+            if (m.parse(arg, i, args)) {
+              break;
+            }
+            return 1; // failed to parse
+          }
+        }
+        if (!matched) {
+          dirs.push_back(arg);
+        }
+      }
+
+      if (!targetArg) {
+        if (dirs.size() < 2) {
+          std::cerr << "Error: No directories or target specified (for "
+                    << cmdName << " command).\n";
+          return 1;
+        }
+        targetArg = dirs.back();
+        dirs.pop_back();
+      }
+      if (dirs.empty()) {
+        std::cerr << "Error: No source directories specified (for " << cmdName
+                  << " command).\n";
+        return 1;
+      }
+
       // If error occurs we want to continue copying next files.
       bool return_value = false;
-      bool const copy_always = (args[1] == "copy_directory");
-      for (auto const& arg : cmMakeRange(args).advance(2).retreat(1)) {
-        if (!cmSystemTools::CopyADirectory(arg, args.back(), copy_always)) {
-          std::cerr << "Error copying directory from \"" << arg << "\" to \""
-                    << args.back() << "\".\n";
+      for (auto const& dir : dirs) {
+        cmsys::Status const status =
+          cmSystemTools::CopyADirectory(dir, *targetArg, when);
+        if (!status) {
+          std::cerr << "Error copying directory from \"" << dir << "\" to \""
+                    << *targetArg << "\": " << status.GetString() << '\n';
           return_value = true;
         }
       }
@@ -903,7 +1268,7 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
 
     if (args[1] == "env") {
 #ifndef CMAKE_BOOTSTRAP
-      cmSystemTools::EnvDiff env;
+      auto envdiff = cmEnvironmentModification{};
 #endif
 
       auto ai = args.cbegin() + 2;
@@ -921,7 +1286,7 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
 #ifdef CMAKE_BOOTSTRAP
           cmSystemTools::UnPutEnv(a.substr(8));
 #else
-          env.UnPutEnv(a.substr(8));
+          envdiff.Add(a.substr(8) + "=unset:");
 #endif
         } else if (a == "--modify") {
 #ifdef CMAKE_BOOTSTRAP
@@ -934,7 +1299,7 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
             return 1;
           }
           std::string const& op = *ai;
-          if (!env.ParseOperation(op)) {
+          if (!envdiff.Add(op)) {
             std::cerr << "cmake -E env: invalid parameter to --modify: " << op
                       << '\n';
             return 1;
@@ -950,7 +1315,10 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
 #ifdef CMAKE_BOOTSTRAP
           cmSystemTools::PutEnv(a);
 #else
-          env.PutEnv(a);
+          auto const pos = a.find('=');
+          std::string const& name = a.substr(0, pos);
+          std::string const& value = a.substr(pos + 1);
+          envdiff.Add(cmStrCat(name, "=set:", value));
 #endif
         } else {
           // This is the beginning of the command.
@@ -963,16 +1331,19 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
         return 1;
       }
 
+      auto env = cmEnvironment{};
 #ifndef CMAKE_BOOTSTRAP
-      env.ApplyToCurrentEnv();
+      env.Update(cmSystemTools::GetEnvironmentVariables());
+      envdiff.ApplyTo(env);
 #endif
 
       // Execute command from remaining arguments.
       std::vector<std::string> cmd(ai, ae);
       int retval;
-      if (cmSystemTools::RunSingleCommand(cmd, nullptr, nullptr, &retval,
-                                          nullptr,
-                                          cmSystemTools::OUTPUT_PASSTHROUGH)) {
+      if (cmSystemTools::RunSingleCommand(
+            cmd, nullptr, nullptr, &retval, nullptr,
+            cmSystemTools::OUTPUT_PASSTHROUGH, cmDuration::zero(),
+            cmProcessOutput::Auto, env.GetVariables())) {
         return retval;
       }
       return 1;
@@ -991,8 +1362,10 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
       // If an error occurs, we want to continue making directories.
       bool return_value = false;
       for (auto const& arg : cmMakeRange(args).advance(2)) {
-        if (!cmSystemTools::MakeDirectory(arg)) {
-          std::cerr << "Error creating directory \"" << arg << "\".\n";
+        cmsys::Status const status = cmSystemTools::MakeDirectory(arg);
+        if (!status) {
+          std::cerr << "Error creating directory \"" << arg
+                    << "\": " << status.GetString() << '\n';
           return_value = true;
         }
       }
@@ -1040,7 +1413,7 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
       bool doing_options = true;
       bool at_least_one_file = false;
       for (auto const& arg : cmMakeRange(args).advance(2)) {
-        if (doing_options && cmHasLiteralPrefix(arg, "-")) {
+        if (doing_options && cmHasPrefix(arg, '-')) {
           if (arg == "--") {
             doing_options = false;
           }
@@ -1118,7 +1491,7 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
         std::cerr << "-E capabilities accepts no additional arguments\n";
         return 1;
       }
-      cmake cm(cmake::RoleInternal, cmState::Unknown);
+      cmake cm(cmState::Role::Internal);
       std::cout << cm.ReportCapabilities();
       return 0;
     }
@@ -1186,7 +1559,13 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
     }
 
     // Command to concat files into one
-    if (args[1] == "cat" && args.size() >= 3) {
+    if (args[1] == "cat") {
+      if (args.size() == 2) {
+        // Destroy console buffers to drop cout/cerr encoding transform.
+        console.reset();
+        cmCatFile(cm::nullopt);
+        return 0;
+      }
       int return_value = 0;
       bool doing_options = true;
       for (auto const& arg : cmMakeRange(args).advance(2)) {
@@ -1194,8 +1573,8 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
           doing_options = false;
           // Destroy console buffers to drop cout/cerr encoding transform.
           console.reset();
-          cmCatFile(arg);
-        } else if (doing_options && cmHasLiteralPrefix(arg, "-")) {
+          cmCatFile(cm::nullopt);
+        } else if (doing_options && cmHasPrefix(arg, '-')) {
           if (arg == "--") {
             doing_options = false;
           } else {
@@ -1349,18 +1728,31 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
     }
 
     // Internal CMake dependency scanning support.
+    // The format is: -E cmake_fastbuild_check_depends <dummy_file>
+    // <space_separated_list_of_real_outputs>
+    if (args[1] == "cmake_fastbuild_check_depends" && args.size() >= 3) {
+      auto const dummyFile = args[2];
+      for (auto const& arg : cmMakeRange(args).advance(3)) {
+        if (!cmSystemTools::FileExists(arg)) {
+          cmSystemTools::RemoveFile(dummyFile);
+          return 0;
+        }
+      }
+      return 0;
+    }
     if (args[1] == "cmake_depends" && args.size() >= 6) {
       bool const verbose = isCMakeVerbose();
 
       // Create a cmake object instance to process dependencies.
       // All we need is the `set` command.
-      cmake cm(cmake::RoleScript, cmState::Unknown);
+      cmake cm(cmState::Role::Script);
       std::string gen;
       std::string homeDir;
       std::string startDir;
       std::string homeOutDir;
       std::string startOutDir;
       std::string depInfo;
+      std::string targetName;
       bool color = false;
       if (args.size() >= 8) {
         // Full signature:
@@ -1369,6 +1761,7 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
         //                    <home-src-dir> <start-src-dir>
         //                    <home-out-dir> <start-out-dir>
         //                    <dep-info> [--color=$(COLOR)]
+        //                    <target-name>
         //
         // All paths are provided.
         gen = args[2];
@@ -1377,9 +1770,18 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
         homeOutDir = args[5];
         startOutDir = args[6];
         depInfo = args[7];
+        size_t targetNameIdx = 8;
         if (args.size() >= 9 && cmHasLiteralPrefix(args[8], "--color=")) {
           // Enable or disable color based on the switch value.
+          targetNameIdx = 9;
           color = (args[8].size() == 8 || cmIsOn(args[8].substr(8)));
+        }
+        if (args.size() > targetNameIdx) {
+          targetName = args[targetNameIdx];
+        } else {
+          std::string targetDir = cmSystemTools::GetFilenamePath(depInfo);
+          targetDir = cmSystemTools::GetFilenameName(targetDir);
+          targetName = targetDir.substr(0, targetDir.size() - 4);
         }
       } else {
         // Support older signature for existing makefiles:
@@ -1396,6 +1798,10 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
         homeOutDir = args[3];
         startOutDir = args[3];
         depInfo = args[5];
+        // Strip the `.dir` suffix. Old CMake always uses this pattern.
+        std::string targetDir = cmSystemTools::GetFilenamePath(depInfo);
+        targetDir = cmSystemTools::GetFilenameName(targetDir);
+        targetName = targetDir.substr(0, targetDir.size() - 4);
       }
 
       // Create a local generator configured for the directory in
@@ -1421,7 +1827,9 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
         lgd->SetRelativePathTop(homeDir, homeOutDir);
 
         // Actually scan dependencies.
-        return lgd->UpdateDependencies(depInfo, verbose, color) ? 0 : 2;
+        return lgd->UpdateDependencies(depInfo, targetName, verbose, color)
+          ? 0
+          : 2;
       }
       return 1;
     }
@@ -1502,19 +1910,24 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
 
     // Tar files
     if (args[1] == "tar" && args.size() > 3) {
-      char const* knownFormats[] = { "7zip", "gnutar", "pax", "paxr", "zip" };
+      char const* knownFormats[] = { "7zip", "gnutar", "pax",
+                                     "paxr", "raw",    "zip" };
 
       std::string const& flags = args[2];
       std::string const& outFile = args[3];
       std::vector<std::string> files;
       std::string mtime;
       std::string format;
+      int numThreads = 1;
+      int compressionLevel = 0;
+      bool compressionLevelFlagPassed = false;
       cmSystemTools::cmTarExtractTimestamps extractTimestamps =
         cmSystemTools::cmTarExtractTimestamps::Yes;
       cmSystemTools::cmTarCompression compress =
-        cmSystemTools::TarCompressNone;
+        cmSystemTools::TarCompressAuto;
       int nCompress = 0;
       bool doing_options = true;
+      std::string encoding = "UTF-8";
       for (auto const& arg : cmMakeRange(args).advance(4)) {
         if (doing_options && cmHasLiteralPrefix(arg, "--")) {
           if (arg == "--") {
@@ -1522,8 +1935,104 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
           } else if (arg == "--zstd") {
             compress = cmSystemTools::TarCompressZstd;
             ++nCompress;
+          } else if (arg == "--lzma") {
+            compress = cmSystemTools::TarCompressLZMA;
+            ++nCompress;
           } else if (cmHasLiteralPrefix(arg, "--mtime=")) {
             mtime = arg.substr(8);
+          } else if (cmHasLiteralPrefix(arg, "--cmake-tar-threads=")) {
+            std::string const& numThreadsStr = arg.substr(20);
+            long numThreadsLong = 0;
+            if (!cmStrToLong(numThreadsStr, &numThreadsLong)) {
+              cmSystemTools::Error(
+                cmStrCat("Invalid --cmake-tar-threads value: '", numThreadsStr,
+                         "' - not a number"));
+              return 1;
+            }
+            if (numThreadsLong >
+                std::numeric_limits<decltype(numThreads)>::max()) {
+              cmSystemTools::Error(
+                cmStrCat("Invalid --cmake-tar-threads value: '", numThreadsStr,
+                         "' - too large"));
+              return 1;
+            }
+            if (numThreadsLong <
+                std::numeric_limits<decltype(numThreads)>::min()) {
+              cmSystemTools::Error(
+                cmStrCat("Invalid --cmake-tar-threads value: '", numThreadsStr,
+                         "' - too small"));
+              return 1;
+            }
+
+            numThreads = static_cast<decltype(numThreads)>(numThreadsLong);
+          } else if (cmHasLiteralPrefix(arg, "--cmake-tar-encoding=")) {
+            encoding = arg.substr(21);
+            if (encoding.empty()) {
+              cmSystemTools::Error(
+                "Encoding value is empty - it must be filled if passed");
+              return 1;
+            }
+          } else if (cmHasLiteralPrefix(arg,
+                                        "--cmake-tar-compression-level=")) {
+            std::string const& compressionLevelStr = arg.substr(30);
+            long compressionLevelLong = 0;
+            if (!cmStrToLong(compressionLevelStr, &compressionLevelLong)) {
+              cmSystemTools::Error(
+                cmStrCat("Invalid --cmake-tar-compression-level value: '",
+                         compressionLevelStr, "' - not a number"));
+              return 1;
+            }
+            if (compressionLevelLong >
+                std::numeric_limits<decltype(compressionLevel)>::max()) {
+              cmSystemTools::Error(
+                cmStrCat("Invalid --cmake-tar-compression-level value: '",
+                         compressionLevelStr, "' - too large"));
+              return 1;
+            }
+            if (compressionLevelLong <
+                std::numeric_limits<decltype(compressionLevel)>::min()) {
+              cmSystemTools::Error(
+                cmStrCat("Invalid --cmake-tar-compression-level value: '",
+                         compressionLevelStr, "' - too small"));
+              return 1;
+            }
+
+            compressionLevel =
+              static_cast<decltype(compressionLevel)>(compressionLevelLong);
+            compressionLevelFlagPassed = true;
+          } else if (cmHasLiteralPrefix(arg,
+                                        "--cmake-tar-compression-method=")) {
+            std::string const& compressionMethodStr = arg.substr(31);
+            if (compressionMethodStr == "none" ||
+                compressionMethodStr == "store") {
+              compress = cmSystemTools::TarCompressNone;
+              ++nCompress;
+            } else if (compressionMethodStr == "deflate" ||
+                       compressionMethodStr == "gzip") {
+              compress = cmSystemTools::TarCompressGZip;
+              ++nCompress;
+            } else if (compressionMethodStr == "bzip2") {
+              compress = cmSystemTools::TarCompressBZip2;
+              ++nCompress;
+            } else if (compressionMethodStr == "lzma") {
+              compress = cmSystemTools::TarCompressLZMA;
+              ++nCompress;
+            } else if (compressionMethodStr == "lzma2" ||
+                       compressionMethodStr == "xz") {
+              compress = cmSystemTools::TarCompressXZ;
+              ++nCompress;
+            } else if (compressionMethodStr == "zstd") {
+              compress = cmSystemTools::TarCompressZstd;
+              ++nCompress;
+            } else if (compressionMethodStr == "ppmd") {
+              compress = cmSystemTools::TarCompressPPMd;
+              ++nCompress;
+            } else {
+              cmSystemTools::Error(
+                cmStrCat("Unknown --cmake-tar-compression-method value: '",
+                         compressionMethodStr, '\''));
+              return 1;
+            }
           } else if (cmHasLiteralPrefix(arg, "--files-from=")) {
             std::string const& files_from = arg.substr(13);
             if (!cmTarFilesFrom(files_from, files)) {
@@ -1584,18 +2093,35 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
           }
         }
       }
-      if ((format == "7zip" || format == "zip") && nCompress > 0) {
-        cmSystemTools::Error("Can not use compression flags with format: " +
-                             format);
-        return 1;
-      }
       if (nCompress > 1) {
         cmSystemTools::Error("Can only compress a tar file one way; "
                              "at most one flag of z, j, or J may be used");
         return 1;
       }
+      if (compressionLevelFlagPassed) {
+        if (nCompress == 0 && format != "zip" && format != "7zip") {
+          cmSystemTools::Error("Can not use --cmake-tar-compression-level "
+                               "without compression algorithm selection");
+          return 1;
+        }
+
+        constexpr int minCompressionLevel = 0;
+        int maxCompressionLevel = 9;
+        if (compress == cmSystemTools::TarCompressZstd && format != "zip") {
+          maxCompressionLevel = 19;
+        }
+
+        if (compressionLevel < minCompressionLevel ||
+            compressionLevel > maxCompressionLevel) {
+          cmSystemTools::Error(cmStrCat(
+            "Compression level must be between ", minCompressionLevel, " and ",
+            maxCompressionLevel, ". Got ", compressionLevel));
+          return 1;
+        }
+      }
+
       if (action == cmSystemTools::TarActionList) {
-        if (!cmSystemTools::ListTar(outFile, files, verbose)) {
+        if (!cmSystemTools::ListTar(outFile, files, encoding, verbose)) {
           cmSystemTools::Error("Problem listing tar: " + outFile);
           return 1;
         }
@@ -1603,15 +2129,17 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
         if (files.empty()) {
           std::cerr << "tar: No files or directories specified\n";
         }
-        if (!cmSystemTools::CreateTar(outFile, files, {}, compress, verbose,
-                                      mtime, format)) {
-          cmSystemTools::Error("Problem creating tar: " + outFile);
+        if (!cmSystemTools::CreateTar(outFile, files, {}, compress, encoding,
+                                      verbose, mtime, format, compressionLevel,
+                                      numThreads)) {
+          cmSystemTools::Error(cmStrCat("Problem creating tar:\n  ", outFile));
           return 1;
         }
       } else if (action == cmSystemTools::TarActionExtract) {
         if (!cmSystemTools::ExtractTar(outFile, files, extractTimestamps,
-                                       verbose)) {
-          cmSystemTools::Error("Problem extracting tar: " + outFile);
+                                       encoding, verbose)) {
+          cmSystemTools::Error(
+            cmStrCat("Problem extracting tar:\n  ", outFile));
           return 1;
         }
 #ifdef _WIN32
@@ -1635,6 +2163,182 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
                              "(list), 'c' (create) or 'x' (extract)");
         return 1;
       }
+      return 0;
+    }
+
+    // bin2c
+    if (args[1] == "bin2c"_s) {
+      auto const usage = []() {
+        std::cerr << "bin2c Usage: -E bin2c "
+                     "[<options>...] "
+                     "[--] [<input-file> [<output-file>]]\n";
+        return 1;
+      };
+      auto const isFilename = [](std::string const& arg) -> bool {
+        return arg == "-"_s || !cmHasLiteralPrefix(arg, "-");
+      };
+
+      static char const validPlaceholderChars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                                  "abcdefghijklmnopqrstuvwxyz"
+                                                  "0123456789/_.+-";
+
+      std::string inputFile = "-";
+      std::string outputFile = "-";
+      cm::optional<cm::string_view> templateFilename;
+      cm::optional<cm::string_view> templateArrayPlaceholder;
+      cm::optional<cm::string_view> templateLengthPlaceholder;
+      bool printTrailingComma = false;
+      bool printSigned = false;
+      auto base = Bin2CBase::Hex;
+
+      using CommandArgument =
+        cmCommandLineArgument<bool(std::string const& value)>;
+      std::vector<CommandArgument> arguments = {
+        CommandArgument{ "--template-file", CommandArgument::Values::One,
+                         [&templateFilename](std::string const& arg) -> bool {
+                           templateFilename = arg;
+                           return true;
+                         } },
+        CommandArgument{
+          "--template-array-placeholder", CommandArgument::Values::One,
+          [&templateArrayPlaceholder](std::string const& arg) -> bool {
+            if (arg.find_first_not_of(validPlaceholderChars) !=
+                std::string::npos) {
+              std::cerr << "Invalid array placeholder name: \"" << arg
+                        << "\"\n";
+              return false;
+            }
+            templateArrayPlaceholder = arg;
+            return true;
+          } },
+        CommandArgument{
+          "--template-length-placeholder", CommandArgument::Values::One,
+          [&templateLengthPlaceholder](std::string const& arg) -> bool {
+            if (arg.find_first_not_of(validPlaceholderChars) !=
+                std::string::npos) {
+              std::cerr << "Invalid length placeholder name: \"" << arg
+                        << "\"\n";
+              return false;
+            }
+            templateLengthPlaceholder = arg;
+            return true;
+          } },
+        CommandArgument{ "--trailing-comma", CommandArgument::Values::Zero,
+                         CommandArgument::setToTrue(printTrailingComma) },
+        CommandArgument{ "--signed", CommandArgument::Values::Zero,
+                         CommandArgument::setToTrue(printSigned) },
+        CommandArgument{ "--decimal", CommandArgument::Values::Zero,
+                         [&base](std::string const&) -> bool {
+                           base = Bin2CBase::Decimal;
+                           return true;
+                         } },
+      };
+
+      size_t i;
+      for (i = 2; i < args.size(); i++) {
+        bool matched = false;
+        auto const& arg = args[i];
+        if (arg == "--"_s) {
+          i++;
+          break;
+        }
+        for (auto const& argument : arguments) {
+          if (argument.matches(arg)) {
+            matched = true;
+            if (!argument.parse(arg, i, args)) {
+              std::cerr << "\n";
+              return usage();
+            }
+            break;
+          }
+        }
+
+        if (isFilename(arg)) {
+          break;
+        }
+        if (!matched) {
+          return usage();
+        }
+      }
+
+      if (i < args.size() - 2) {
+        return usage();
+      }
+      if (i < args.size()) {
+        if (!isFilename(args[i])) {
+          return usage();
+        }
+        inputFile = args[i];
+        i++;
+      }
+      if (i < args.size()) {
+        if (!isFilename(args[i])) {
+          return usage();
+        }
+        outputFile = args[i];
+        i++;
+      }
+
+      cm::optional<Bin2CTemplateFile> templateFile;
+      cmsys::ifstream templateStream;
+      if (templateFilename) {
+        templateStream.open(templateFilename->data());
+        if (!templateStream) {
+          std::cerr << "Could not open template file for reading: \""
+                    << *templateFilename << "\"\n";
+          return 1;
+        }
+        templateFile =
+          Bin2CTemplateFile{ &templateStream,
+                             templateArrayPlaceholder.value_or("array"_s),
+                             templateLengthPlaceholder.value_or("length"_s) };
+      } else {
+        if (templateArrayPlaceholder) {
+          std::cerr << "Cannot use --template-array-placeholder without "
+                       "--template-file\n\n";
+          return usage();
+        }
+        if (templateLengthPlaceholder) {
+          std::cerr << "Cannot use --template-length-placeholder without "
+                       "--template-file\n\n";
+          return usage();
+        }
+      }
+
+      std::istream* sin = &std::cin;
+      cmsys::ifstream fin;
+      if (inputFile != "-"_s) {
+        fin.open(inputFile.c_str(), std::ios::in | std::ios::binary);
+        if (!fin) {
+          std::cerr << "Could not open file for reading: \"" << inputFile
+                    << "\"\n";
+          return 1;
+        }
+        sin = &fin;
+#ifdef _WIN32
+      } else {
+        _setmode(fileno(stdin), _O_BINARY);
+#endif
+      }
+
+      std::ostream* sout = &std::cout;
+      cmGeneratedFileStream fout;
+      if (outputFile != "-"_s) {
+        fout.Open(outputFile);
+        if (!fout) {
+          std::cerr << "Could not open file for writing: \"" << outputFile
+                    << "\"\n";
+          return 1;
+        }
+        fout.SetCopyIfDifferent(true);
+        sout = &fout;
+      }
+
+      if (!Bin2C(*sout, *sin, templateFile, printTrailingComma, printSigned,
+                 base)) {
+        return 1;
+      }
+
       return 0;
     }
 
@@ -1691,7 +2395,7 @@ int cmcmd::ExecuteCMakeCommand(std::vector<std::string> const& args,
       }
       // Create a cmake object instance to process dependencies.
       // All we need is the `set` command.
-      cmake cm(cmake::RoleScript, cmState::Unknown);
+      cmake cm(cmState::Role::Script);
       std::string homeDir;
       std::string startDir;
       std::string homeOutDir;
@@ -1735,8 +2439,21 @@ int cmcmd::HashSumFile(std::vector<std::string> const& args,
   int retval = 0;
 
   for (auto const& filename : cmMakeRange(args).advance(2)) {
-    // Cannot compute sum of a directory
-    if (cmSystemTools::FileIsDirectory(filename)) {
+    if (filename == "-") {
+#ifdef _WIN32
+      _setmode(fileno(stdin), _O_BINARY);
+#endif
+      cmCryptoHash hasher(algo);
+      std::string value = hasher.HashStream(std::cin);
+      if (value.empty()) {
+        // To mimic "md5sum/shasum" behavior in a shell:
+        std::cerr << filename << ": No such file or directory\n";
+        retval++;
+      } else {
+        std::cout << value << "  " << filename << '\n';
+      }
+    } else if (cmSystemTools::FileIsDirectory(filename)) {
+      // Cannot compute sum of a directory
       std::cerr << "Error: " << filename << " is a directory\n";
       retval++;
     } else {
@@ -2059,7 +2776,7 @@ int cmcmd::RunPreprocessor(std::vector<std::string> const& command,
     return 1;
   }
   if (process.GetStatus(0).ExitStatus != 0) {
-    cmUVPipeIStream errorStream(process.GetLoop(), process.ErrorStream());
+    cmUVIStream errorStream(process.ErrorStream());
     std::cerr << errorStream.rdbuf();
 
     return 1;
@@ -2184,7 +2901,7 @@ int cmcmd::RunLLVMRC(std::vector<std::string> const& args)
     return result;
   }
   if (process.GetStatus(0).ExitStatus != 0) {
-    cmUVPipeIStream errorStream(process.GetLoop(), process.ErrorStream());
+    cmUVIStream errorStream(process.ErrorStream());
     std::cerr << errorStream.rdbuf();
     return 1;
   }
@@ -2246,7 +2963,9 @@ int cmcmd::VisualStudioLink(std::vector<std::string> const& args, int type,
   std::vector<std::string> expandedArgs;
   for (std::string const& i : args) {
     // check for nmake temporary files
-    if (i[0] == '@' && !cmHasLiteralPrefix(i, "@CMakeFiles")) {
+    if (i[0] == '@' &&
+        !(cmHasLiteralPrefix(i, "@CMakeFiles") ||
+          cmHasLiteralPrefix(i, "@.o/") || cmHasLiteralPrefix(i, "@.o\\"))) {
       cmsys::ifstream fin(i.substr(1).c_str());
       std::string line;
       while (cmSystemTools::GetLineFromStream(fin, line)) {
@@ -2341,13 +3060,13 @@ bool cmVSLink::Parse(std::vector<std::string>::const_iterator argBeg,
   // Parse our own arguments.
   std::string intDir;
   auto arg = argBeg;
-  while (arg != argEnd && cmHasLiteralPrefix(*arg, "-")) {
+  while (arg != argEnd && cmHasPrefix(*arg, '-')) {
     if (*arg == "--") {
       ++arg;
       break;
     }
     if (*arg == "--manifests") {
-      for (++arg; arg != argEnd && !cmHasLiteralPrefix(*arg, "-"); ++arg) {
+      for (++arg; arg != argEnd && !cmHasPrefix(*arg, '-'); ++arg) {
         this->UserManifests.push_back(*arg);
       }
     } else if (cmHasLiteralPrefix(*arg, "--intdir=")) {

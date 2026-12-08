@@ -19,13 +19,13 @@
 
 #include "cmsys/RegularExpression.hxx"
 
+#include "cmCMakePresetsGraph.h"
 #include "cmCTest.h"
 #include "cmCTestGenericHandler.h"
 #include "cmCTestTypes.h" // IWYU pragma: keep
 #include "cmDuration.h"
 #include "cmListFileCache.h"
 
-class cmMakefile;
 class cmXMLWriter;
 
 struct cmCTestTestOptions
@@ -56,7 +56,23 @@ struct cmCTestTestOptions
   std::string ExcludeTestListFile;
   std::string ResourceSpecFile;
   std::string JUnitXMLFileName;
+
+  std::string CoverageTool;
+
+  std::vector<std::string> TestPassthroughArguments;
 };
+
+/** Apply a resolved TestPreset's fields to \a opts.
+ *
+ * Both the \c ctest \c --preset CLI path and the \c ctest_test(PRESET)
+ * script-command path call this to keep the mapping in one place and avoid
+ * drift when new preset fields are added.
+ *
+ * Fields that do not live in cmCTestTestOptions (e.g. ParallelLevel, Repeat,
+ * Timeout, NoTestsAction) are handled separately at each call site.
+ */
+void cmCTestApplyTestPresetToOptions(
+  cmCTestTestOptions& opts, cmCMakePresetsGraph::TestPreset const& preset);
 
 /** \class cmCTestTestHandler
  * \brief A class that handles ctest -S invocations
@@ -130,7 +146,10 @@ public:
     void AppendError(cm::string_view err);
     cm::optional<std::string> Error;
     std::string Name;
+    // working directory for test, overridden by WORKING_DIRECTORY property
     std::string Directory;
+    // Original directory of test creation
+    std::string CTestDirectory;
     std::vector<std::string> Args;
     std::vector<std::string> RequiredFiles;
     std::vector<std::string> Depends;
@@ -195,6 +214,7 @@ public:
     std::string TestMeasurementsOutput;
     std::string InstrumentationFile;
     int TestCount = 0;
+    cm::optional<cmDuration> StartTestTime;
     cmCTestTestProperties* Properties = nullptr;
   };
 
@@ -242,7 +262,7 @@ protected:
   bool ProcessOptions();
   void LogTestSummary(std::vector<std::string> const& passed,
                       std::vector<std::string> const& failed,
-                      cmDuration const& durationInSecs);
+                      cmDuration durationInSecs);
   void LogDisabledTests(std::vector<cmCTestTestResult> const& disabledTests);
   void LogFailedTests(std::vector<std::string> const& failed,
                       SetOfTests const& resultsSet);

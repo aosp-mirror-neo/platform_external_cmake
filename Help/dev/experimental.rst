@@ -37,42 +37,27 @@ When activated, this experimental feature provides the following:
 
 * The package name associated with specific targets may be specified
   using the ``CMAKE_EXPORT_FIND_PACKAGE_NAME`` variable and/or
-``EXPORT_FIND_PACKAGE_NAME`` target property.
+  ``EXPORT_FIND_PACKAGE_NAME`` target property.
 
-Export |CPS| Package Information
-================================
+Export |CPS| Package Information for ``install(EXPORT)``
+========================================================
 
 In order to activate support for this experimental feature, set
 
-* variable ``CMAKE_EXPERIMENTAL_EXPORT_PACKAGE_INFO`` to
-* value ``b80be207-778e-46ba-8080-b23bba22639e``.
+* variable ``CMAKE_EXPERIMENTAL_MAPPED_PACKAGE_INFO`` to
+* value ``ababa1b5-7099-495f-a9cd-e22d38f274f2``.
 
-This UUID may change in future versions of CMake.  Be sure to use the value
+These UUIDs may change in future versions of CMake.  Be sure to use the values
 documented here by the source tree of the version of CMake with which you are
 experimenting.
 
 When activated, this experimental feature provides the following:
 
-* The experimental ``install(PACKAGE_INFO)`` command is available to export
-  package information in the |CPS|_ format.
+* Setting ``CMAKE_INSTALL_EXPORTS_AS_PACKAGE_INFO`` enables generation of
+  package information in the |CPS|_ format via the ``install(EXPORT)`` command.
 
-Find/Import |CPS| Packages
-==========================
-
-In order to activate support for this experimental feature, set
-
-* variable ``CMAKE_EXPERIMENTAL_FIND_CPS_PACKAGES`` to
-* value ``e82e467b-f997-4464-8ace-b00808fff261``.
-
-This UUID may change in future versions of CMake.  Be sure to use the value
-documented here by the source tree of the version of CMake with which you are
-experimenting.
-
-When activated, this experimental feature provides the following:
-
-* The :command:`find_package` command will also search for packages which are
-  described using |CPS|_. Refer to the :command:`find_package` documentation
-  for details.
+.. _CPS: https://cps-org.github.io/cps/
+.. |CPS| replace:: Common Package Specification
 
 C++ ``import std`` support
 ==========================
@@ -81,23 +66,20 @@ In order to activate support for ``import std`` in C++23 and newer targets,
 set
 
 * variable ``CMAKE_EXPERIMENTAL_CXX_IMPORT_STD`` to
-* value ``d0edc3af-4c50-42ea-a356-e2862fe7a444``.
+* value ``f35a9ac6-8463-4d38-8eec-5d6008153e7d``.
 
 This UUID may change in future versions of CMake.  Be sure to use the value
 documented here by the source tree of the version of CMake with which you are
 experimenting.  It must be set before the ``CXX`` toolchain is discovered by
-CMake, usually as part of a :command:`project` call.
+CMake, usually as part of a ``project()`` call.
 
 When activated, this experimental feature provides the following:
 
-* The :prop_tgt:`CXX_MODULE_STD` target property and its initializing variable
-  :variable:`CMAKE_CXX_MODULE_STD`.
+* The ``CXX_MODULE_STD`` target property and its initializing variable
+  ``CMAKE_CXX_MODULE_STD``.
 
 * Targets with the property set to a true value and at least ``cxx_std_23``
   may use ``import std;`` in any scanned C++ source file.
-
-.. _CPS: https://cps-org.github.io/cps/
-.. |CPS| replace:: Common Package Specification
 
 Build database support
 ======================
@@ -105,7 +87,7 @@ Build database support
 In order to activate support for exporting build databases, set
 
 * variable ``CMAKE_EXPERIMENTAL_EXPORT_BUILD_DATABASE`` to
-* value ``73194a1d-c0b5-41b9-9190-a4512925e192``.
+* value ``70ef007e-b743-492d-9407-e35eeac03a40``.
 
 This UUID may change in future versions of CMake.  Be sure to use the value
 documented here by the source tree of the version of CMake with which you are
@@ -120,22 +102,33 @@ When activated, this experimental feature provides the following:
 * Targets with the property set to a true value will have their C++ build
   information exported to the build database.
 
-Instrumentation
-===============
+Software Bill Of Materials (SBOM)
+=================================
 
-In order to activate support for the :command:`cmake_instrumentation` command,
+In order to activate support for the :command:`install(SBOM)` command,
 set
 
-* variable ``CMAKE_EXPERIMENTAL_INSTRUMENTATION`` to
-* value ``a37d1069-1972-4901-b9c9-f194aaf2b6e0``.
+* variable ``CMAKE_EXPERIMENTAL_GENERATE_SBOM`` to
+* value ``2d856d6d-53e8-488b-a17f-d486d2cac317``.
 
-To enable instrumentation at the user-level, files should be placed under
-either
-``<CMAKE_CONFIG_DIR>/instrumentation-a37d1069-1972-4901-b9c9-f194aaf2b6e0`` or
-``<CMAKE_BINARY_DIR>/.cmake/instrumentation-a37d1069-1972-4901-b9c9-f194aaf2b6e0``.
+This UUID may change in future versions of CMake.  Be sure to use the value
+documented here by the source tree of the version of CMake with which you are
+experimenting.
 
-To include instrumentation data in CTest XML files (for submission to CDash),
-you need to set the following environment variables:
+When activated, this experimental feature provides the following:
 
-* ``CTEST_USE_INSTRUMENTATION=1``
-* ``CTEST_EXPERIMENTAL_INSTRUMENTATION=a37d1069-1972-4901-b9c9-f194aaf2b6e0``
+* The experimental ``export(SBOM)`` and ``install(SBOM)`` commands are
+  available to generate a Software Bill of Materials or "SBOM" for the current
+  project. See :command:`install(SBOM)` for a complete overview of the command.
+
+Rust Support
+============
+
+In order to activate support for Rust, set
+
+* variable ``CMAKE_EXPERIMENTAL_RUST`` to
+* value ``b6fdddce-bf66-41a5-bc5f-077f6fa4d2a1``.
+
+This UUID may change in future versions of CMake.  Be sure to use the value
+documented here by the source tree of the version of CMake with which you are
+experimenting.

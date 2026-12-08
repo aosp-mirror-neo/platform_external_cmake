@@ -3,15 +3,16 @@
 #include "cmCTest.h"
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <ratio>
 #include <sstream>
@@ -33,13 +34,15 @@
 #include "cmsys/Directory.hxx"
 #include "cmsys/FStream.hxx"
 #include "cmsys/RegularExpression.hxx"
+#include "cmsys/String.h"
 #include "cmsys/SystemInformation.hxx"
 #ifndef _WIN32
 #  include <unistd.h> // IWYU pragma: keep
 #endif
 
-#include "cm_get_date.h"
+#include "cm_parse_date.h"
 
+#include "cmCMakePresetsArgs.h"
 #include "cmCMakePresetsGraph.h"
 #include "cmCTestBuildAndTest.h"
 #include "cmCTestScriptHandler.h"
@@ -75,6 +78,12 @@
 #if defined(__BEOS__) || defined(__HAIKU__)
 #  include <be/kernel/OS.h> /* disable_debugger() API. */
 #endif
+
+namespace {
+cm::string_view const kVT100_EraseLine = "\x1B[K"_s;
+}
+
+struct tm;
 
 struct cmCTest::Private
 {
@@ -114,10 +123,9 @@ struct cmCTest::Private
   bool UseHTTP10 = false;
   bool PrintLabels = false;
   bool Failover = false;
-  bool UseVerboseInstrumentation = false;
   cmJSONState parseState;
 
-  bool FlushTestProgressLine = false;
+  bool TestProgressNewlinePending = false;
 
   // these are helper classes
   cmCTestBuildAndTest BuildAndTest;
@@ -159,9 +167,13 @@ struct cmCTest::Private
 
   int CompatibilityMode;
 
-  // information for the --build-and-test options
+  // Build and source directories used by various operating modes.
+  // BinaryDir is the active build tree.
+  // TestDir and SourceDir hold the raw values from --test-dir/--build-dir and
+  // --source-dir respectively, before path normalization is applied.
   std::string BinaryDir;
   std::string TestDir;
+  std::string SourceDir;
 
   std::string NotesFiles;
 
@@ -215,7 +227,7 @@ struct tm* cmCTest::GetNightlyTime(std::string const& str, bool tomorrowtag)
   char buf[1024];
   std::snprintf(buf, sizeof(buf), "%d%02d%02d %s", lctime->tm_year + 1900,
                 lctime->tm_mon + 1, lctime->tm_mday, str.c_str());
-  time_t ntime = cm_get_date(tctime, buf);
+  time_t ntime = cm_parse_date(tctime, buf);
   cmCTestLog(this, DEBUG,
              "   Get the nightly start time: " << ntime << std::endl);
   tctime = time(nullptr);
@@ -297,7 +309,8 @@ std::string cmCTest::DecodeURL(std::string const& in)
 {
   std::string out;
   for (char const* c = in.c_str(); *c; ++c) {
-    if (*c == '%' && isxdigit(*(c + 1)) && isxdigit(*(c + 2))) {
+    if (*c == '%' && cmsysString_isxdigit(*(c + 1)) &&
+        cmsysString_isxdigit(*(c + 2))) {
       char buf[3] = { *(c + 1), *(c + 2), 0 };
       out.append(1, static_cast<char>(strtoul(buf, nullptr, 16)));
       c += 2;
@@ -318,10 +331,6 @@ cmCTest::cmCTest()
   envValue.clear();
   if (cmSystemTools::GetEnv("CTEST_PROGRESS_OUTPUT", envValue)) {
     this->Impl->TestProgressOutput = !cmIsOff(envValue);
-  }
-  envValue.clear();
-  if (cmSystemTools::GetEnv("CTEST_USE_VERBOSE_INSTRUMENTATION", envValue)) {
-    this->Impl->UseVerboseInstrumentation = !cmIsOff(envValue);
   }
   envValue.clear();
 
@@ -358,6 +367,48 @@ cm::optional<size_t> cmCTest::GetParallelLevel() const
 void cmCTest::SetParallelLevel(cm::optional<size_t> level)
 {
   this->Impl->ParallelLevel = level;
+}
+
+bool cmCTest::UpdateStateFromEnvironment()
+{
+  // handle CTEST_PARALLEL_LEVEL environment variable
+  if (!this->Impl->ParallelLevelSetInCli) {
+    if (cm::optional<std::string> parallelEnv =
+          cmSystemTools::GetEnvVar("CTEST_PARALLEL_LEVEL")) {
+      if (parallelEnv->empty() ||
+          parallelEnv->find_first_not_of(" \t") == std::string::npos) {
+        // An empty value tells ctest to choose a default.
+        this->SetParallelLevel(cm::nullopt);
+      } else {
+        // A non-empty value must be a non-negative integer.
+        // Otherwise, ignore it.
+        unsigned long plevel = 0;
+        if (cmStrToULong(*parallelEnv, &plevel)) {
+          this->SetParallelLevel(plevel);
+        }
+      }
+    }
+  }
+
+  // handle CTEST_NO_TESTS_ACTION environment variable
+  if (!this->Impl->NoTestsModeSetInCli) {
+    std::string action;
+    if (cmSystemTools::GetEnv("CTEST_NO_TESTS_ACTION", action) &&
+        !action.empty()) {
+      if (action == "error"_s) {
+        this->Impl->NoTestsMode = cmCTest::NoTests::Error;
+      } else if (action == "ignore"_s) {
+        this->Impl->NoTestsMode = cmCTest::NoTests::Ignore;
+      } else {
+        cmCTestLog(this, ERROR_MESSAGE,
+                   "Unknown value for CTEST_NO_TESTS_ACTION: '" << action
+                                                                << '\'');
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 unsigned long cmCTest::GetTestLoad() const
@@ -534,6 +585,7 @@ bool cmCTest::UpdateCTestConfiguration()
     // No need to exit if we are not producing XML
     if (this->Impl->ProduceXML) {
       cmCTestLog(this, WARNING, "Cannot find file: " << fileName << std::endl);
+      this->ApplyDefinitionsToCTestConfig();
       return false;
     }
   } else {
@@ -597,6 +649,8 @@ bool cmCTest::UpdateCTestConfiguration()
     this->Impl->CompressXMLFiles =
       cmIsOn(this->GetCTestConfiguration("CompressSubmission"));
   }
+  // Command-line definitions override values loaded from the config file.
+  this->ApplyDefinitionsToCTestConfig();
   return true;
 }
 
@@ -665,7 +719,7 @@ bool cmCTest::OpenOutputFile(std::string const& path, std::string const& name,
       return false;
     }
   }
-  std::string filename = testingDir + "/" + name;
+  std::string filename = cmStrCat(testingDir, '/', name);
   stream.Open(filename);
   if (!stream) {
     cmCTestLog(this, ERROR_MESSAGE,
@@ -697,8 +751,8 @@ bool cmCTest::AddIfExists(Part part, std::string const& file)
 
 bool cmCTest::CTestFileExists(std::string const& filename)
 {
-  std::string testingDir = this->Impl->BinaryDir + "/Testing/" +
-    this->Impl->CurrentTag + "/" + filename;
+  std::string testingDir = cmStrCat(this->Impl->BinaryDir, "/Testing/",
+                                    this->Impl->CurrentTag, '/', filename);
   return cmSystemTools::FileExists(testingDir);
 }
 
@@ -726,11 +780,78 @@ int cmCTest::ProcessSteps()
   script.CreateCMake();
   cmMakefile& mf = *script.GetMakefile();
   this->ReadCustomConfigurationFileTree(this->Impl->BinaryDir, &mf);
-  this->SetTimeLimit(mf.GetDefinition("CTEST_TIME_LIMIT"));
   this->SetCMakeVariables(mf);
+
+  // Inject variables passed via -D so that ctest_* commands can read them
+  // using mf.GetDefinition(). This matches what cmCTestScriptHandler does
+  // before running a -S script. SetCMakeVariables() (above) only defines
+  // variables that correspond to a CTest Configuration key. Other variables
+  // such as CTEST_PRESET are read directly from the makefile and would
+  // otherwise be invisible here.
+  for (auto const& def : this->GetDefinitions()) {
+    mf.AddDefinition(def.first, def.second);
+  }
+
+  if (!this->Impl->SourceDir.empty() && this->Impl->TestDir.empty() &&
+      this->Impl->CTestConfigurationOverwrites.find("BuildDirectory") ==
+        this->Impl->CTestConfigurationOverwrites.end()) {
+    std::string const configurePresetName =
+      cmNonempty(mf.GetDefinition("CTEST_CONFIGURE_PRESET"))
+      ? *mf.GetDefinition("CTEST_CONFIGURE_PRESET")
+      : mf.GetSafeDefinition("CTEST_PRESET");
+    if (!configurePresetName.empty()) {
+      // Check if we should use the binary directory from the specified
+      // configure preset.
+      std::string const sourceDir =
+        this->GetCTestConfiguration("SourceDirectory");
+      std::string const rawPresetsFile =
+        mf.GetSafeDefinition("CTEST_PRESETS_FILE");
+      std::string const presetsFile = rawPresetsFile.empty()
+        ? std::string{}
+        : cmSystemTools::CollapseFullPath(rawPresetsFile, sourceDir);
+      cmCMakePresetsGraph presetsGraph;
+      if (!sourceDir.empty()) {
+        if (!presetsGraph.ReadProjectPresets(sourceDir, presetsFile)) {
+          cmCTestLog(this, ERROR_MESSAGE,
+                     "Could not read presets from \""
+                       << sourceDir << "\":\n "
+                       << presetsGraph.parseState.GetErrorMessage()
+                       << std::endl);
+          return 12;
+        }
+        cmCMakePresetsGraph::PresetResolveResult<
+          cmCMakePresetsGraph::ConfigurePreset>
+          resolveResult = presetsGraph.ResolvePreset(
+            configurePresetName, presetsGraph.ConfigurePresets);
+        cm::optional<std::string> resolveError =
+          cmCMakePresetsGraph::FormatPresetError<
+            cmCMakePresetsGraph::ConfigurePreset>(
+            resolveResult.StatusCode, resolveResult.ErrorPresetName,
+            sourceDir);
+        if (resolveError) {
+          cmCTestLog(this, ERROR_MESSAGE, *resolveError << std::endl);
+          return 12;
+        }
+        if (resolveResult.Preset && !resolveResult.Preset->BinaryDir.empty()) {
+          std::string const binaryDir = resolveResult.Preset->BinaryDir;
+          this->SetCTestConfiguration("BuildDirectory", binaryDir);
+          this->Impl->BinaryDir = binaryDir;
+          cmSystemTools::SetLogicalWorkingDirectory(binaryDir);
+          mf.AddDefinition("CTEST_BINARY_DIRECTORY", binaryDir);
+          // Re-parse DartConfiguration.tcl since we changed BinaryDir.
+          this->UpdateCTestConfiguration();
+          this->SetCMakeVariables(mf);
+        }
+      }
+    }
+  }
+
+  // CTEST_TIME_LIMIT may come from CTestCustom.cmake (already in the makefile)
+  // or from the config map (just populated by SetCMakeVariables above).
+  this->SetTimeLimit(mf.GetDefinition("CTEST_TIME_LIMIT"));
   std::vector<cmListFileArgument> args{
-    cmListFileArgument("RETURN_VALUE", cmListFileArgument::Unquoted, 0),
-    cmListFileArgument("return_value", cmListFileArgument::Unquoted, 0),
+    cmListFileArgument("RETURN_VALUE"_s, cmListFileArgument::Unquoted, 0),
+    cmListFileArgument("return_value"_s, cmListFileArgument::Unquoted, 0),
   };
 
   if (this->Impl->Parts[PartStart]) {
@@ -822,8 +943,8 @@ int cmCTest::ProcessSteps()
     d.Load(notes_dir);
     unsigned long kk;
     for (kk = 0; kk < d.GetNumberOfFiles(); kk++) {
-      char const* file = d.GetFile(kk);
-      std::string fullname = notes_dir + "/" + file;
+      std::string const& file = d.GetFileName(kk);
+      std::string fullname = cmStrCat(notes_dir, '/', file);
       if (cmSystemTools::FileExists(fullname, true)) {
         if (!this->Impl->NotesFiles.empty()) {
           this->Impl->NotesFiles += ";";
@@ -845,16 +966,26 @@ int cmCTest::ProcessSteps()
 
     std::string count = this->GetCTestConfiguration("CTestSubmitRetryCount");
     std::string delay = this->GetCTestConfiguration("CTestSubmitRetryDelay");
-    auto const func = cmListFileFunction(
-      "ctest_submit", 0, 0,
-      {
-        cmListFileArgument("RETRY_COUNT", cmListFileArgument::Unquoted, 0),
-        cmListFileArgument(count, cmListFileArgument::Quoted, 0),
-        cmListFileArgument("RETRY_DELAY", cmListFileArgument::Unquoted, 0),
-        cmListFileArgument(delay, cmListFileArgument::Quoted, 0),
-        cmListFileArgument("RETURN_VALUE", cmListFileArgument::Unquoted, 0),
-        cmListFileArgument("return_value", cmListFileArgument::Unquoted, 0),
-      });
+    std::vector<cmListFileArgument> submitArgs = {
+      cmListFileArgument("RETRY_COUNT"_s, cmListFileArgument::Unquoted, 0),
+      cmListFileArgument(count, cmListFileArgument::Quoted, 0),
+      cmListFileArgument("RETRY_DELAY"_s, cmListFileArgument::Unquoted, 0),
+      cmListFileArgument(delay, cmListFileArgument::Quoted, 0),
+      cmListFileArgument("RETURN_VALUE"_s, cmListFileArgument::Unquoted, 0),
+      cmListFileArgument("return_value"_s, cmListFileArgument::Unquoted, 0),
+    };
+    cmValue submitParts = mf.GetDefinition("CTEST_SUBMIT_PARTS");
+    if (submitParts && !submitParts->empty()) {
+      cmList submitPartsList{ *submitParts };
+      if (!submitPartsList.empty()) {
+        submitArgs.emplace_back("PARTS"_s, cmListFileArgument::Unquoted, 0);
+        for (auto const& part : submitPartsList) {
+          submitArgs.emplace_back(part, cmListFileArgument::Quoted, 0);
+        }
+      }
+    }
+    auto const func =
+      cmListFileFunction("ctest_submit", 0, 0, std::move(submitArgs));
     auto status = cmExecutionStatus(mf);
     if (!mf.ExecuteCommand(func, status) ||
         std::stoi(mf.GetDefinition("return_value")) < 0) {
@@ -923,9 +1054,7 @@ bool cmCTest::RunMakeCommand(std::string const& command, std::string& output,
     builder.SetWorkingDirectory(dir);
   }
   auto chain = builder.Start();
-  cm::uv_pipe_ptr outputStream;
-  outputStream.init(chain.GetLoop(), 0);
-  uv_pipe_open(outputStream, chain.OutputStream());
+  uv_stream_t* outputStream = chain.OutputStream();
 
   // Initialize tick's
   std::string::size_type tick = 0;
@@ -1004,6 +1133,7 @@ bool cmCTest::RunMakeCommand(std::string const& command, std::string& output,
         break;
     }
   } else {
+    chain.Terminate();
     cmCTestLog(this, WARNING, "There was a timeout" << std::endl);
   }
 
@@ -1012,32 +1142,7 @@ bool cmCTest::RunMakeCommand(std::string const& command, std::string& output,
 
 std::string cmCTest::SafeBuildIdField(std::string const& value)
 {
-  std::string safevalue(value);
-
-  if (!safevalue.empty()) {
-    // Disallow non-filename and non-space whitespace characters.
-    // If they occur, replace them with ""
-    //
-    char const* disallowed = "\\:*?\"<>|\n\r\t\f\v";
-
-    if (safevalue.find_first_of(disallowed) != std::string::npos) {
-      std::string::size_type i = 0;
-      std::string::size_type n = strlen(disallowed);
-      char replace[2];
-      replace[1] = 0;
-
-      for (i = 0; i < n; ++i) {
-        replace[0] = disallowed[i];
-        cmSystemTools::ReplaceString(safevalue, replace, "");
-      }
-    }
-  }
-
-  if (safevalue.empty()) {
-    safevalue = "(empty)";
-  }
-
-  return safevalue;
+  return value.empty() ? "(empty)" : value;
 }
 
 void cmCTest::StartXML(cmXMLWriter& xml, cmake* cm, bool append)
@@ -1058,8 +1163,8 @@ void cmCTest::StartXML(cmXMLWriter& xml, cmake* cm, bool append)
 
   std::string buildname =
     cmCTest::SafeBuildIdField(this->GetCTestConfiguration("BuildName"));
-  std::string stamp = cmCTest::SafeBuildIdField(this->Impl->CurrentTag + "-" +
-                                                this->GetTestGroupString());
+  std::string stamp = cmCTest::SafeBuildIdField(
+    cmStrCat(this->Impl->CurrentTag, '-', this->GetTestGroupString()));
   std::string site =
     cmCTest::SafeBuildIdField(this->GetCTestConfiguration("Site"));
 
@@ -1176,8 +1281,9 @@ int cmCTest::GenerateCTestNotesOutput(cmXMLWriter& xml, cmake* cm,
                             "<file:///Dart/Source/Server/XSL/Build.xsl> \"");
   xml.StartElement("Site");
   xml.Attribute("BuildName", buildname);
-  xml.Attribute("BuildStamp",
-                this->Impl->CurrentTag + "-" + this->GetTestGroupString());
+  xml.Attribute(
+    "BuildStamp",
+    cmStrCat(this->Impl->CurrentTag, '-', this->GetTestGroupString()));
   xml.Attribute("Name", this->GetCTestConfiguration("Site"));
   xml.Attribute("Generator",
                 std::string("ctest-") + cmVersion::GetCMakeVersion());
@@ -1201,7 +1307,7 @@ int cmCTest::GenerateCTestNotesOutput(cmXMLWriter& xml, cmake* cm,
       }
       ifs.close();
     } else {
-      xml.Content("Problem reading file: " + file + "\n");
+      xml.Content(cmStrCat("Problem reading file: ", file, '\n'));
       cmCTestLog(this, ERROR_MESSAGE,
                  "Problem reading file: " << file << " while creating notes"
                                           << std::endl);
@@ -1277,8 +1383,8 @@ std::string cmCTest::Base64GzipEncodeFile(std::string const& file)
   std::vector<std::string> files;
   files.push_back(file);
 
-  if (!cmSystemTools::CreateTar(tarFile, files, {},
-                                cmSystemTools::TarCompressGZip, false)) {
+  if (!cmSystemTools::CreateTar(
+        tarFile, files, {}, cmSystemTools::TarCompressGZip, "UTF-8", false)) {
     cmCTestLog(this, ERROR_MESSAGE,
                "Error creating tar while "
                "encoding file: "
@@ -1484,7 +1590,9 @@ void cmCTest::ErrorMessageUnknownDashDValue(std::string const& val)
              "  ctest -D Nightly\n"
              "  ctest -D Nightly(Start|Update|Configure|Build)\n"
              "  ctest -D Nightly(Test|Coverage|MemCheck|Submit)\n"
-             "  ctest -D NightlyMemoryCheck\n");
+             "  ctest -D NightlyMemoryCheck\n"
+             "  ctest -D CTEST_<VAR>=<value>\n"
+             "  ctest -D <var>:<type>=<value>\n");
 }
 
 bool cmCTest::CheckArgument(std::string const& arg, cm::string_view varg1,
@@ -1523,16 +1631,26 @@ bool cmCTest::AddVariableDefinition(std::string const& arg)
     return true;
   }
 
+  // Also accept CTEST_VAR=VALUE (without :TYPE=).
+  auto const eq = arg.find('=');
+  if (eq != std::string::npos && eq > 0) {
+    name = arg.substr(0, eq);
+    if (cmHasLiteralPrefix(name, "CTEST_")) {
+      this->Impl->Definitions[name] = arg.substr(eq + 1);
+      return true;
+    }
+  }
+
   return false;
 }
 
-bool cmCTest::SetArgsFromPreset(std::string const& presetName,
-                                bool listPresets)
+bool cmCTest::SetArgsFromPreset(cmCMakePresetsArgs const& args)
 {
   auto const workingDirectory = cmSystemTools::GetLogicalWorkingDirectory();
 
   cmCMakePresetsGraph settingsFile;
-  auto result = settingsFile.ReadProjectPresets(workingDirectory);
+  auto result =
+    settingsFile.ReadProjectPresets(workingDirectory, args.PresetsFile);
   if (result != true) {
     cmSystemTools::Error(cmStrCat("Could not read presets from ",
                                   workingDirectory, ":\n",
@@ -1540,40 +1658,23 @@ bool cmCTest::SetArgsFromPreset(std::string const& presetName,
     return false;
   }
 
-  if (listPresets) {
+  if (args.ListPresets) {
     settingsFile.PrintTestPresetList();
     return true;
   }
 
-  auto presetPair = settingsFile.TestPresets.find(presetName);
-  if (presetPair == settingsFile.TestPresets.end()) {
-    cmSystemTools::Error(cmStrCat("No such test preset in ", workingDirectory,
-                                  ": \"", presetName, '"'));
+  auto resolveResult =
+    settingsFile.ResolvePreset(args.PresetName, settingsFile.TestPresets);
+  auto resolveError =
+    cmCMakePresetsGraph::FormatPresetError<cmCMakePresetsGraph::TestPreset>(
+      resolveResult.StatusCode, resolveResult.ErrorPresetName,
+      workingDirectory);
+  if (resolveError) {
+    cmSystemTools::Error(*resolveError);
     settingsFile.PrintTestPresetList();
     return false;
   }
-
-  if (presetPair->second.Unexpanded.Hidden) {
-    cmSystemTools::Error(cmStrCat("Cannot use hidden test preset in ",
-                                  workingDirectory, ": \"", presetName, '"'));
-    settingsFile.PrintTestPresetList();
-    return false;
-  }
-
-  auto const& expandedPreset = presetPair->second.Expanded;
-  if (!expandedPreset) {
-    cmSystemTools::Error(cmStrCat("Could not evaluate test preset \"",
-                                  presetName, "\": Invalid macro expansion"));
-    settingsFile.PrintTestPresetList();
-    return false;
-  }
-
-  if (!expandedPreset->ConditionResult) {
-    cmSystemTools::Error(cmStrCat("Cannot use disabled test preset in ",
-                                  workingDirectory, ": \"", presetName, '"'));
-    settingsFile.PrintTestPresetList();
-    return false;
-  }
+  auto const* expandedPreset = resolveResult.Preset;
 
   auto configurePresetPair =
     settingsFile.ConfigurePresets.find(expandedPreset->ConfigurePreset);
@@ -1659,76 +1760,12 @@ bool cmCTest::SetArgsFromPreset(std::string const& presetName,
     this->Impl->SubprojectSummary =
       expandedPreset->Output->SubprojectSummary.value_or(true);
 
-    if (expandedPreset->Output->MaxPassedTestOutputSize) {
-      this->Impl->TestOptions.OutputSizePassed =
-        *expandedPreset->Output->MaxPassedTestOutputSize;
-    }
-
-    if (expandedPreset->Output->MaxFailedTestOutputSize) {
-      this->Impl->TestOptions.OutputSizeFailed =
-        *expandedPreset->Output->MaxFailedTestOutputSize;
-    }
-
-    if (expandedPreset->Output->TestOutputTruncation) {
-      this->Impl->TestOptions.OutputTruncation =
-        *expandedPreset->Output->TestOutputTruncation;
-    }
-
     if (expandedPreset->Output->MaxTestNameWidth) {
       this->Impl->MaxTestNameWidth = *expandedPreset->Output->MaxTestNameWidth;
     }
   }
 
-  if (expandedPreset->Filter) {
-    if (expandedPreset->Filter->Include) {
-      this->Impl->TestOptions.IncludeRegularExpression =
-        expandedPreset->Filter->Include->Name;
-      if (!expandedPreset->Filter->Include->Label.empty()) {
-        this->Impl->TestOptions.LabelRegularExpression.push_back(
-          expandedPreset->Filter->Include->Label);
-      }
-
-      if (expandedPreset->Filter->Include->Index) {
-        if (expandedPreset->Filter->Include->Index->IndexFile.empty()) {
-          auto const& start = expandedPreset->Filter->Include->Index->Start;
-          auto const& end = expandedPreset->Filter->Include->Index->End;
-          auto const& stride = expandedPreset->Filter->Include->Index->Stride;
-          std::string indexOptions;
-          indexOptions += (start ? std::to_string(*start) : "") + ",";
-          indexOptions += (end ? std::to_string(*end) : "") + ",";
-          indexOptions += (stride ? std::to_string(*stride) : "") + ",";
-          indexOptions +=
-            cmJoin(expandedPreset->Filter->Include->Index->SpecificTests, ",");
-
-          this->Impl->TestOptions.TestsToRunInformation = indexOptions;
-        } else {
-          this->Impl->TestOptions.TestsToRunInformation =
-            expandedPreset->Filter->Include->Index->IndexFile;
-        }
-      }
-
-      this->Impl->TestOptions.UseUnion =
-        expandedPreset->Filter->Include->UseUnion.value_or(false);
-    }
-
-    if (expandedPreset->Filter->Exclude) {
-      this->Impl->TestOptions.ExcludeRegularExpression =
-        expandedPreset->Filter->Exclude->Name;
-      if (!expandedPreset->Filter->Exclude->Label.empty()) {
-        this->Impl->TestOptions.ExcludeLabelRegularExpression.push_back(
-          expandedPreset->Filter->Exclude->Label);
-      }
-
-      if (expandedPreset->Filter->Exclude->Fixtures) {
-        this->Impl->TestOptions.ExcludeFixtureRegularExpression =
-          expandedPreset->Filter->Exclude->Fixtures->Any;
-        this->Impl->TestOptions.ExcludeFixtureSetupRegularExpression =
-          expandedPreset->Filter->Exclude->Fixtures->Setup;
-        this->Impl->TestOptions.ExcludeFixtureCleanupRegularExpression =
-          expandedPreset->Filter->Exclude->Fixtures->Cleanup;
-      }
-    }
-  }
+  cmCTestApplyTestPresetToOptions(this->Impl->TestOptions, *expandedPreset);
 
   if (expandedPreset->Execution) {
     this->Impl->StopOnFailure =
@@ -1737,13 +1774,14 @@ bool cmCTest::SetArgsFromPreset(std::string const& presetName,
       expandedPreset->Execution->EnableFailover.value_or(false);
 
     if (expandedPreset->Execution->Jobs) {
-      auto jobs = *expandedPreset->Execution->Jobs;
-      this->SetParallelLevel(jobs);
+      cm::optional<unsigned int> jobs = *expandedPreset->Execution->Jobs;
+      if (jobs.has_value()) {
+        this->SetParallelLevel(static_cast<size_t>(jobs.value()));
+      } else {
+        this->SetParallelLevel(cm::nullopt);
+      }
       this->Impl->ParallelLevelSetInCli = true;
     }
-
-    this->Impl->TestOptions.ResourceSpecFile =
-      expandedPreset->Execution->ResourceSpecFile;
 
     if (expandedPreset->Execution->TestLoad) {
       auto testLoad = *expandedPreset->Execution->TestLoad;
@@ -1834,46 +1872,10 @@ int cmCTest::Run(std::vector<std::string> const& args)
   bool processSteps = false;
   bool SRArgumentSpecified = false;
   std::vector<std::pair<std::string, bool>> runScripts;
+  cmCMakePresetsArgs presetsArgs;
 
   // copy the command line
   cm::append(this->Impl->InitialCommandLineArguments, args);
-
-  // check if a test preset was specified
-
-  bool listPresets =
-    find(args.begin(), args.end(), "--list-presets") != args.end();
-  auto it =
-    std::find_if(args.begin(), args.end(), [](std::string const& arg) -> bool {
-      return arg == "--preset" || cmHasLiteralPrefix(arg, "--preset=");
-    });
-  if (listPresets || it != args.end()) {
-    std::string errormsg;
-    bool success;
-
-    if (listPresets) {
-      // If listing presets we don't need a presetName
-      success = this->SetArgsFromPreset("", listPresets);
-    } else {
-      if (cmHasLiteralPrefix(*it, "--preset=")) {
-        auto const& presetName = it->substr(9);
-        success = this->SetArgsFromPreset(presetName, listPresets);
-      } else if (++it != args.end()) {
-        auto const& presetName = *it;
-        success = this->SetArgsFromPreset(presetName, listPresets);
-      } else {
-        cmSystemTools::Error("'--preset' requires an argument");
-        success = false;
-      }
-    }
-
-    if (listPresets) {
-      return success ? 0 : 1;
-    }
-
-    if (!success) {
-      return 1;
-    }
-  }
 
   auto const dashD = [this, &processSteps](std::string const& targ) -> bool {
     // AddTestsForDashboard parses the dashboard type and converts it
@@ -2055,6 +2057,30 @@ int cmCTest::Run(std::vector<std::string> const& args)
 
   using CommandArgument =
     cmCommandLineArgument<bool(std::string const& value)>;
+
+  auto const presetArguments = std::vector<CommandArgument>{
+    CommandArgument{ "--list-presets", CommandArgument::Values::Zero,
+                     [&presetsArgs](std::string const&) -> bool {
+                       presetsArgs.ListPresets = true;
+                       return true;
+                     } },
+    CommandArgument{ "--preset", "'--preset' requires an argument",
+                     CommandArgument::Values::One,
+                     [&presetsArgs](std::string const& presetArg) -> bool {
+                       presetsArgs.PresetName = presetArg;
+                       return true;
+                     } },
+    CommandArgument{ "--presets-file", "'--presets-file' requires an argument",
+                     CommandArgument::Values::One,
+                     [&presetsArgs](std::string const& presetFileArg) -> bool {
+                       presetsArgs.PresetsFile =
+                         cmSystemTools::ToNormalizedPathOnDisk(presetFileArg);
+                       return true;
+                     } }
+  };
+  auto const isPresetArgument = [&](std::string const& arg) -> bool {
+    return cmHasLiteralPrefix(arg, "--preset") || arg == "--list-presets";
+  };
 
   auto const arguments = std::vector<CommandArgument>{
     CommandArgument{ "--dashboard", CommandArgument::Values::One, dashD },
@@ -2438,6 +2464,18 @@ int cmCTest::Run(std::vector<std::string> const& args)
                      } },
     CommandArgument{ "-A", CommandArgument::Values::One, dashA },
     CommandArgument{ "--add-notes", CommandArgument::Values::One, dashA },
+    CommandArgument{ "--source-dir", "'--source-dir' requires an argument",
+                     CommandArgument::Values::One,
+                     [this](std::string const& dir) -> bool {
+                       this->Impl->SourceDir = dir;
+                       return true;
+                     } },
+    CommandArgument{ "--build-dir", "'--build-dir' requires an argument",
+                     CommandArgument::Values::One,
+                     [this](std::string const& dir) -> bool {
+                       this->Impl->TestDir = dir;
+                       return true;
+                     } },
     CommandArgument{ "--test-dir", "'--test-dir' requires an argument",
                      CommandArgument::Values::One,
                      [this](std::string const& dir) -> bool {
@@ -2527,9 +2565,45 @@ int cmCTest::Run(std::vector<std::string> const& args)
                      } },
   };
 
-  // process the command line arguments
+  // Process command line arguments for presets first, since other arguments
+  // can override those settings.
   for (size_t i = 1; i < args.size(); ++i) {
     std::string const& arg = args[i];
+    for (auto const& m : presetArguments) {
+      if (m.matches(arg)) {
+        if (!m.parse(arg, i, args)) {
+          return 1;
+        }
+        break;
+      }
+    }
+  }
+
+  if (presetsArgs.HasPresetsArg()) {
+    bool success = this->SetArgsFromPreset(presetsArgs);
+    if (presetsArgs.ListPresets) {
+      return static_cast<int>(!success);
+    }
+    if (!success) {
+      return 1;
+    }
+  }
+
+  // Process the remaining command line arguments.
+  bool hadPassthroughDelimiter = false;
+  for (size_t i = 1; i < args.size(); ++i) {
+    std::string const& arg = args[i];
+
+    // The "--" argument terminates processing and passes
+    // all remaining arguments through to the tests.
+    if (arg == "--"_s) {
+      hadPassthroughDelimiter = true;
+      std::copy(
+        args.begin() + i + 1, args.end(),
+        std::back_inserter(this->Impl->TestOptions.TestPassthroughArguments));
+      break;
+    }
+
     bool matched = false;
     for (auto const& m : arguments) {
       if (m.matches(arg)) {
@@ -2557,53 +2631,40 @@ int cmCTest::Run(std::vector<std::string> const& args)
         this->Impl->BuildAndTest.TestCommandArgs.emplace_back(args[i]);
       }
     }
-    if (!matched && cmHasLiteralPrefix(arg, "-") &&
-        !cmHasLiteralPrefix(arg, "--preset")) {
+    if (!matched && cmHasPrefix(arg, '-') && !isPresetArgument(arg)) {
       cmSystemTools::Error(cmStrCat("Unknown argument: ", arg));
       cmSystemTools::Error("Run 'ctest --help' for all supported options.");
       return 1;
     }
   }
 
-  // handle CTEST_PARALLEL_LEVEL environment variable
-  if (!this->Impl->ParallelLevelSetInCli) {
-    if (cm::optional<std::string> parallelEnv =
-          cmSystemTools::GetEnvVar("CTEST_PARALLEL_LEVEL")) {
-      if (parallelEnv->empty() ||
-          parallelEnv->find_first_not_of(" \t") == std::string::npos) {
-        // An empty value tells ctest to choose a default.
-        this->SetParallelLevel(cm::nullopt);
-      } else {
-        // A non-empty value must be a non-negative integer.
-        // Otherwise, ignore it.
-        unsigned long plevel = 0;
-        if (cmStrToULong(*parallelEnv, &plevel)) {
-          this->SetParallelLevel(plevel);
-        }
-      }
+  if (!this->UpdateStateFromEnvironment()) {
+    return 1;
+  }
+
+  // Passthrough arguments (after --) are only supported in direct test
+  // execution mode, not --build-and-test, -S, or -D/-T/-M modes.
+  if (hadPassthroughDelimiter) {
+    if (cmakeAndTest) {
+      cmSystemTools::Error(
+        "The -- option cannot be used with --build-and-test. "
+        "Use --build-options or --test-command to forward arguments.");
+      return 1;
+    }
+    if (!runScripts.empty()) {
+      cmSystemTools::Error(
+        "The -- option cannot be used with -S or -SP script mode.");
+      return 1;
+    }
+    if (processSteps) {
+      cmSystemTools::Error(
+        "The -- option cannot be used with -D, -T, or -M dashboard mode.");
+      return 1;
     }
   }
 
-  // handle CTEST_NO_TESTS_ACTION environment variable
-  if (!this->Impl->NoTestsModeSetInCli) {
-    std::string action;
-    if (cmSystemTools::GetEnv("CTEST_NO_TESTS_ACTION", action) &&
-        !action.empty()) {
-      if (action == "error"_s) {
-        this->Impl->NoTestsMode = cmCTest::NoTests::Error;
-      } else if (action == "ignore"_s) {
-        this->Impl->NoTestsMode = cmCTest::NoTests::Ignore;
-      } else {
-        cmCTestLog(this, ERROR_MESSAGE,
-                   "Unknown value for CTEST_NO_TESTS_ACTION: '" << action
-                                                                << '\'');
-        return 1;
-      }
-    }
-  }
-
-  // TestProgressOutput only supported if console supports it and not logging
-  // to a file
+  // TestProgressOutput only supported if console supports it and not
+  // logging to a file
   this->Impl->TestProgressOutput = this->Impl->TestProgressOutput &&
     !this->Impl->OutputLogFile && this->ProgressOutputSupportedByConsole();
 #ifdef _WIN32
@@ -2631,6 +2692,19 @@ int cmCTest::Run(std::vector<std::string> const& args)
   if (!this->Impl->TestDir.empty()) {
     workDir = cmSystemTools::ToNormalizedPathOnDisk(this->Impl->TestDir);
   }
+
+  // When --source-dir is given, record it as the source directory override
+  // and ensure the binary directory exists so an empty dir is accepted.
+  if (!this->Impl->SourceDir.empty()) {
+    this->Impl->CTestConfigurationOverwrites["SourceDirectory"] =
+      cmSystemTools::ToNormalizedPathOnDisk(this->Impl->SourceDir);
+    if (!cmSystemTools::MakeDirectory(workDir)) {
+      cmCTestLog(this, ERROR_MESSAGE,
+                 "Failed to create directory: " << workDir << std::endl);
+      return 1;
+    }
+  }
+
   cmWorkingDirectory changeDir(workDir);
   if (changeDir.Failed()) {
     cmCTestLog(this, ERROR_MESSAGE, changeDir.GetError() << std::endl);
@@ -2686,9 +2760,7 @@ int cmCTest::ExecuteTests(std::vector<std::string> const& args)
   cmCTestTestHandler handler(this);
 
   {
-    cmake cm(cmake::RoleScript, cmState::CTest);
-    cm.SetHomeDirectory("");
-    cm.SetHomeOutputDirectory("");
+    cmake cm(cmState::Role::CTest);
     cm.GetCurrentSnapshot().SetDefaultDefinitions();
     cmGlobalGenerator gg(&cm);
     cmMakefile mf(&gg, cm.GetCurrentSnapshot());
@@ -2700,11 +2772,18 @@ int cmCTest::ExecuteTests(std::vector<std::string> const& args)
 
   cmInstrumentation instrumentation(this->GetBinaryDir());
   auto processHandler = [&handler]() -> int {
-    return handler.ProcessHandler();
+    return handler.ProcessHandler() != 0 ? cmCTest::TEST_ERRORS : 0;
   };
-  int ret = instrumentation.InstrumentCommand("ctest", args, processHandler);
-  instrumentation.CollectTimingData(cmInstrumentationQuery::Hook::PostTest);
-  if (ret < 0) {
+  std::map<std::string, std::string> data;
+  data["showOnly"] = this->GetShowOnly() ? "1" : "0";
+  int ret = instrumentation.InstrumentCommand(
+    "ctest", args,
+    [processHandler]() -> cmInstrumentation::CommandResult {
+      return { processHandler(), cm::nullopt, cm::nullopt };
+    },
+    data);
+  instrumentation.CollectTimingData(cmInstrumentationQuery::Hook::PostCTest);
+  if (ret == cmCTest::TEST_ERRORS) {
     cmCTestLog(this, ERROR_MESSAGE, "Errors while running CTest\n");
     if (!this->Impl->OutputTestOutputOnTestFailure) {
       std::string const lastTestLog =
@@ -2715,10 +2794,8 @@ int cmCTest::ExecuteTests(std::vector<std::string> const& args)
                  "Use \"--rerun-failed --output-on-failure\" to re-run the "
                  "failed cases verbosely.\n");
     }
-    return cmCTest::TEST_ERRORS;
   }
-
-  return 0;
+  return ret;
 }
 
 int cmCTest::RunCMakeAndTest()
@@ -2772,7 +2849,7 @@ void cmCTest::SetStopTime(std::string const& time_str)
            lctime->tm_mon + 1, lctime->tm_mday, time_str.c_str(),
            tzone_offset);
 
-  time_t stop_time = cm_get_date(current_time, buf);
+  time_t stop_time = cm_parse_date(current_time, buf);
   if (stop_time == -1) {
     this->Impl->StopTime = std::chrono::system_clock::time_point();
     return;
@@ -3203,82 +3280,140 @@ bool cmCTest::SetCTestConfigurationFromCMakeVariable(
   return true;
 }
 
+namespace {
+// Mapping of CTEST_* variable names to CTest configuration keys.
+struct CTestVarConfigEntry
+{
+  char const* Var;    // CTEST_* variable name
+  char const* Config; // CTest configuration key
+};
+
+// clang-format off
+CTestVarConfigEntry const kCTestVarConfigMap[] = {
+  // General
+  { "CTEST_SITE",                          "Site"                        },
+  { "CTEST_BUILD_NAME",                    "BuildName"                   },
+  { "CTEST_NIGHTLY_START_TIME",            "NightlyStartTime"            },
+  { "CTEST_SOURCE_DIRECTORY",              "SourceDirectory"             },
+  { "CTEST_BINARY_DIRECTORY",              "BuildDirectory"              },
+  // Start step
+  { "CTEST_CHECKOUT_COMMAND",              "CheckoutCommand"             },
+  // Update step
+  { "CTEST_UPDATE_COMMAND",                "UpdateCommand"               },
+  { "CTEST_UPDATE_OPTIONS",                "UpdateOptions"               },
+  { "CTEST_UPDATE_TYPE",                   "UpdateType"                  },
+  { "CTEST_CVS_COMMAND",                   "CVSCommand"                  },
+  { "CTEST_CVS_UPDATE_OPTIONS",            "CVSUpdateOptions"            },
+  { "CTEST_SVN_COMMAND",                   "SVNCommand"                  },
+  { "CTEST_SVN_UPDATE_OPTIONS",            "SVNUpdateOptions"            },
+  { "CTEST_SVN_OPTIONS",                   "SVNOptions"                  },
+  { "CTEST_BZR_COMMAND",                   "BZRCommand"                  },
+  { "CTEST_BZR_UPDATE_OPTIONS",            "BZRUpdateOptions"            },
+  { "CTEST_GIT_COMMAND",                   "GITCommand"                  },
+  { "CTEST_GIT_UPDATE_OPTIONS",            "GITUpdateOptions"            },
+  { "CTEST_GIT_INIT_SUBMODULES",           "GITInitSubmodules"           },
+  { "CTEST_GIT_UPDATE_CUSTOM",             "GITUpdateCustom"             },
+  { "CTEST_UPDATE_VERSION_ONLY",           "UpdateVersionOnly"           },
+  { "CTEST_UPDATE_VERSION_OVERRIDE",       "UpdateVersionOverride"       },
+  { "CTEST_HG_COMMAND",                    "HGCommand"                   },
+  { "CTEST_HG_UPDATE_OPTIONS",             "HGUpdateOptions"             },
+  { "CTEST_P4_COMMAND",                    "P4Command"                   },
+  { "CTEST_P4_UPDATE_CUSTOM",              "P4UpdateCustom"              },
+  { "CTEST_P4_UPDATE_OPTIONS",             "P4UpdateOptions"             },
+  { "CTEST_P4_CLIENT",                     "P4Client"                    },
+  { "CTEST_P4_OPTIONS",                    "P4Options"                   },
+  // Configure step
+  { "CTEST_CONFIGURE_COMMAND",             "ConfigureCommand"            },
+  { "CTEST_LABELS_FOR_SUBPROJECTS",        "LabelsForSubprojects"        },
+  { "CTEST_CMAKE_GENERATOR",               "CMakeGenerator"              },
+  { "CTEST_CMAKE_GENERATOR_PLATFORM",      "CMakeGeneratorPlatform"      },
+  { "CTEST_CMAKE_GENERATOR_TOOLSET",       "CMakeGeneratorToolset"       },
+  // Build step
+  { "CTEST_BUILD_COMMAND",                 "MakeCommand"                 },
+  { "CTEST_USE_LAUNCHERS",                 "UseLaunchers"                },
+  { "CTEST_BUILD_FLAGS",                   "BuildFlags"                  },
+  { "CTEST_BUILD_TARGET",                  "BuildTarget"                 },
+  // Test step
+  { "CTEST_TEST_TIMEOUT",                  "TimeOut"                     },
+  { "CTEST_TEST_COVERAGE_TOOL",            "CTestTestCoverageTool"       },
+  { "CTEST_RESOURCE_SPEC_FILE",            "ResourceSpecFile"            },
+  { "CTEST_TEST_LOAD",                     "TestLoad"                    },
+  // Coverage step
+  { "CTEST_COVERAGE_COMMAND",              "CoverageCommand"             },
+  { "CTEST_COVERAGE_EXTRA_FLAGS",          "CoverageExtraFlags"          },
+  { "CTEST_EXTRA_COVERAGE_GLOB",           "ExtraCoverageGlob"           },
+  // MemCheck step
+  { "CTEST_MEMORYCHECK_TYPE",              "MemoryCheckType"             },
+  { "CTEST_MEMORYCHECK_SANITIZER_OPTIONS", "MemoryCheckSanitizerOptions" },
+  { "CTEST_MEMORYCHECK_COMMAND",           "MemoryCheckCommand"          },
+  { "CTEST_MEMORYCHECK_COMMAND_OPTIONS",   "MemoryCheckCommandOptions"   },
+  { "CTEST_MEMORYCHECK_SUPPRESSIONS_FILE", "MemoryCheckSuppressionFile"  },
+  // Submit step
+  { "CTEST_NOTES_FILES",                   "NotesFiles"                  },
+  { "CTEST_EXTRA_SUBMIT_FILES",            "ExtraSubmitFiles"            },
+  { "CTEST_SUBMIT_PARTS",                  "SubmitParts"                 },
+  { "CTEST_SUBMIT_URL",                    "SubmitURL"                   },
+  { "CTEST_DROP_METHOD",                   "DropMethod"                  },
+  { "CTEST_DROP_SITE_USER",                "DropSiteUser"                },
+  { "CTEST_DROP_SITE_PASSWORD",            "DropSitePassword"            },
+  { "CTEST_DROP_SITE",                     "DropSite"                    },
+  { "CTEST_DROP_LOCATION",                 "DropLocation"                },
+  { "CTEST_TLS_VERIFY",                    "TLSVerify"                   },
+  { "CTEST_TLS_VERSION",                   "TLSVersion"                  },
+  { "CTEST_CURL_OPTIONS",                  "CurlOptions"                 },
+  { "CTEST_SUBMIT_INACTIVITY_TIMEOUT",     "SubmitInactivityTimeout"     },
+  { "CTEST_TIME_LIMIT",                    "TimeLimit"                   },
+};
+// clang-format on
+
+// Entries accepted by ApplyDefinitionsToCTestConfig() (i.e. settable via
+// "ctest -D") but not emitted by SetCMakeVariables(), because their forward
+// direction is handled outside of that function.
+//
+//   CTEST_CVS_CHECKOUT - Deprecated alias for CTEST_CHECKOUT_COMMAND.
+//                        The canonical name is already in kCTestVarConfigMap.
+//   CTEST_CHANGE_ID    - Handler commands push this *into* the config map
+//                        themselves rather than reading it out;
+//                        SetCMakeVariables intentionally has no entry for it.
+CTestVarConfigEntry const kCTestVarConfigMapReverseOnly[] = {
+  { "CTEST_CVS_CHECKOUT", "CheckoutCommand" },
+  { "CTEST_CHANGE_ID", "ChangeId" },
+};
+} // namespace
+
 void cmCTest::SetCMakeVariables(cmMakefile& mf)
 {
-  auto set = [&](char const* cmake_var, char const* ctest_opt) {
-    std::string val = this->GetCTestConfiguration(ctest_opt);
+  for (auto const& entry : kCTestVarConfigMap) {
+    std::string val = this->GetCTestConfiguration(entry.Config);
     if (!val.empty()) {
       cmCTestOptionalLog(
         this, HANDLER_VERBOSE_OUTPUT,
-        "SetCMakeVariable:" << cmake_var << ":" << val << std::endl, false);
-      mf.AddDefinition(cmake_var, val);
+        "SetCMakeVariable:" << entry.Var << ":" << val << std::endl, false);
+      mf.AddDefinition(entry.Var, val);
     }
-  };
+  }
+}
 
-  set("CTEST_SITE", "Site");
-  set("CTEST_BUILD_NAME", "BuildName");
-  set("CTEST_NIGHTLY_START_TIME", "NightlyStartTime");
-  set("CTEST_SOURCE_DIRECTORY", "SourceDirectory");
-  set("CTEST_BINARY_DIRECTORY", "BuildDirectory");
+void cmCTest::ApplyDefinitionsToCTestConfig()
+{
+  // Build a reverse-lookup map from both tables the first time this is called.
+  static std::map<std::string, std::string> const reverseMap = []() {
+    std::map<std::string, std::string> m;
+    for (auto const& e : kCTestVarConfigMap) {
+      m.emplace(e.Var, e.Config);
+    }
+    for (auto const& e : kCTestVarConfigMapReverseOnly) {
+      m.emplace(e.Var, e.Config);
+    }
+    return m;
+  }();
 
-  // CTest Update Step
-  set("CTEST_UPDATE_COMMAND", "UpdateCommand");
-  set("CTEST_UPDATE_OPTIONS", "UpdateOptions");
-  set("CTEST_UPDATE_TYPE", "UpdateType");
-  set("CTEST_CVS_COMMAND", "CVSCommand");
-  set("CTEST_CVS_UPDATE_OPTIONS", "CVSUpdateOptions");
-  set("CTEST_SVN_COMMAND", "SVNCommand");
-  set("CTEST_SVN_UPDATE_OPTIONS", "SVNUpdateOptions");
-  set("CTEST_SVN_OPTIONS", "SVNOptions");
-  set("CTEST_BZR_COMMAND", "BZRCommand");
-  set("CTEST_BZR_UPDATE_OPTIONS", "BZRUpdateOptions");
-  set("CTEST_GIT_COMMAND", "GITCommand");
-  set("CTEST_GIT_UPDATE_OPTIONS", "GITUpdateOptions");
-  set("CTEST_GIT_INIT_SUBMODULES", "GITInitSubmodules");
-  set("CTEST_GIT_UPDATE_CUSTOM", "GITUpdateCustom");
-  set("CTEST_UPDATE_VERSION_ONLY", "UpdateVersionOnly");
-  set("CTEST_UPDATE_VERSION_OVERRIDE", "UpdateVersionOverride");
-  set("CTEST_HG_COMMAND", "HGCommand");
-  set("CTEST_HG_UPDATE_OPTIONS", "HGUpdateOptions");
-  set("CTEST_P4_COMMAND", "P4Command");
-  set("CTEST_P4_UPDATE_CUSTOM", "P4UpdateCustom");
-  set("CTEST_P4_UPDATE_OPTIONS", "P4UpdateOptions");
-  set("CTEST_P4_CLIENT", "P4Client");
-  set("CTEST_P4_OPTIONS", "P4Options");
-
-  // CTest Configure Step
-  set("CTEST_CONFIGURE_COMMAND", "ConfigureCommand");
-  set("CTEST_LABELS_FOR_SUBPROJECTS", "LabelsForSubprojects");
-
-  // CTest Build Step
-  set("CTEST_BUILD_COMMAND", "MakeCommand");
-  set("CTEST_USE_LAUNCHERS", "UseLaunchers");
-
-  // CTest Test Step
-  set("CTEST_TEST_TIMEOUT", "TimeOut");
-
-  // CTest Coverage Step
-  set("CTEST_COVERAGE_COMMAND", "CoverageCommand");
-  set("CTEST_COVERAGE_EXTRA_FLAGS", "CoverageExtraFlags");
-
-  // CTest MemCheck Step
-  set("CTEST_MEMORYCHECK_TYPE", "MemoryCheckType");
-  set("CTEST_MEMORYCHECK_SANITIZER_OPTIONS", "MemoryCheckSanitizerOptions");
-  set("CTEST_MEMORYCHECK_COMMAND", "MemoryCheckCommand");
-  set("CTEST_MEMORYCHECK_COMMAND_OPTIONS", "MemoryCheckCommandOptions");
-  set("CTEST_MEMORYCHECK_SUPPRESSIONS_FILE", "MemoryCheckSuppressionFile");
-
-  // CTest Submit Step
-  set("CTEST_SUBMIT_URL", "SubmitURL");
-  set("CTEST_DROP_METHOD", "DropMethod");
-  set("CTEST_DROP_SITE_USER", "DropSiteUser");
-  set("CTEST_DROP_SITE_PASSWORD", "DropSitePassword");
-  set("CTEST_DROP_SITE", "DropSite");
-  set("CTEST_DROP_LOCATION", "DropLocation");
-  set("CTEST_TLS_VERIFY", "TLSVerify");
-  set("CTEST_TLS_VERSION", "TLSVersion");
-  set("CTEST_CURL_OPTIONS", "CurlOptions");
-  set("CTEST_SUBMIT_INACTIVITY_TIMEOUT", "SubmitInactivityTimeout");
+  for (auto const& def : this->Impl->Definitions) {
+    auto const it = reverseMap.find(def.first);
+    if (it != reverseMap.end()) {
+      this->SetCTestConfiguration(it->second.c_str(), def.second);
+    }
+  }
 }
 
 bool cmCTest::RunCommand(std::vector<std::string> const& args,
@@ -3314,24 +3449,20 @@ bool cmCTest::RunCommand(std::vector<std::string> const& args,
         auto* timedOutPtr = static_cast<bool*>(t->data);
         *timedOutPtr = true;
       },
-      static_cast<uint64_t>(timeout.count() * 1000.0), 0);
+      static_cast<uint64_t>(timeout.count() * 1000.0), 0,
+      cm::uv_update_time::yes);
   }
 
   std::vector<char> tempOutput;
   bool outFinished = false;
-  cm::uv_pipe_ptr outStream;
   std::vector<char> tempError;
   bool errFinished = false;
-  cm::uv_pipe_ptr errStream;
   cmProcessOutput processOutput(encoding);
-  auto startRead = [this, &chain, &processOutput](
-                     cm::uv_pipe_ptr& pipe, int stream,
-                     std::vector<char>& temp,
+  auto startRead = [this, &processOutput](
+                     uv_stream_t* stream, std::vector<char>& temp,
                      bool& finished) -> std::unique_ptr<cmUVStreamReadHandle> {
-    pipe.init(chain.GetLoop(), 0);
-    uv_pipe_open(pipe, stream);
     return cmUVStreamRead(
-      pipe,
+      stream,
       [this, &temp, &processOutput](std::vector<char> data) {
         cm::append(temp, data);
         if (this->Impl->ExtraVerbose) {
@@ -3342,10 +3473,8 @@ bool cmCTest::RunCommand(std::vector<std::string> const& args,
       },
       [&finished]() { finished = true; });
   };
-  auto outputHandle =
-    startRead(outStream, chain.OutputStream(), tempOutput, outFinished);
-  auto errorHandle =
-    startRead(errStream, chain.ErrorStream(), tempError, errFinished);
+  auto outputHandle = startRead(chain.OutputStream(), tempOutput, outFinished);
+  auto errorHandle = startRead(chain.ErrorStream(), tempError, errFinished);
   while (!timedOut && !(outFinished && errFinished)) {
     uv_run(&chain.GetLoop(), UV_RUN_ONCE);
   }
@@ -3371,6 +3500,7 @@ bool cmCTest::RunCommand(std::vector<std::string> const& args,
 
   bool result = true;
   if (timedOut) {
+    chain.Terminate();
     char const* error_str = "Process terminated due to timeout\n";
     cmCTestLog(this, ERROR_MESSAGE, error_str << std::endl);
     stdErr->append(error_str, strlen(error_str));
@@ -3464,22 +3594,19 @@ void cmCTest::Log(LogType logType, std::string msg, bool suppress)
   if (!this->Impl->Quiet) {
     if (logType == HANDLER_TEST_PROGRESS_OUTPUT) {
       if (this->Impl->TestProgressOutput) {
-        if (this->Impl->FlushTestProgressLine) {
-          printf("\r");
-          this->Impl->FlushTestProgressLine = false;
-          std::cout.flush();
+        if (this->Impl->TestProgressNewlinePending) {
+          this->Impl->TestProgressNewlinePending = false;
+          std::cout << '\r';
         }
 
         if (msg.find('\n') != std::string::npos) {
-          this->Impl->FlushTestProgressLine = true;
+          this->Impl->TestProgressNewlinePending = true;
           msg.erase(std::remove(msg.begin(), msg.end(), '\n'), msg.end());
         }
 
-        std::cout << msg;
-#ifndef _WIN32
-        printf("\x1B[K"); // move caret to end
-#endif
-        std::cout.flush();
+        // ProgressOutputSupportedByConsole() already verified VT100 support.
+        // Erase the rest of the line before printing the message.
+        std::cout << kVT100_EraseLine << msg << std::flush;
         return;
       }
       logType = HANDLER_OUTPUT;
@@ -3667,11 +3794,6 @@ cmInstrumentation& cmCTest::GetInstrumentation()
   return *this->Impl->Instrumentation;
 }
 
-bool cmCTest::GetUseVerboseInstrumentation() const
-{
-  return this->Impl->UseVerboseInstrumentation;
-}
-
 void cmCTest::ConvertInstrumentationSnippetsToXML(cmXMLWriter& xml,
                                                   std::string const& subdir)
 {
@@ -3687,7 +3809,7 @@ void cmCTest::ConvertInstrumentationSnippetsToXML(cmXMLWriter& xml,
 
   for (unsigned int i = 0; i < d.GetNumberOfFiles(); i++) {
     std::string fpath = d.GetFilePath(i);
-    std::string fname = d.GetFile(i);
+    std::string const& fname = d.GetFileName(i);
     if (fname.rfind('.', 0) == 0) {
       continue;
     }
@@ -3700,6 +3822,8 @@ void cmCTest::ConvertInstrumentationSnippetsToXML(cmXMLWriter& xml,
 bool cmCTest::ConvertInstrumentationJSONFileToXML(std::string const& fpath,
                                                   cmXMLWriter& xml)
 {
+  bool verboseCommands = this->GetInstrumentation().HasOption(
+    cmInstrumentationQuery::Option::CDashVerbose);
   Json::Value root;
   this->Impl->parseState = cmJSONState(fpath, &root);
   if (!this->Impl->parseState.errors.empty()) {
@@ -3734,7 +3858,7 @@ bool cmCTest::ConvertInstrumentationJSONFileToXML(std::string const& fpath,
   bool generating_test_xml = root["role"] == "test";
   if (!generating_test_xml) {
     std::string element_name = root["role"].asString();
-    element_name[0] = static_cast<char>(std::toupper(element_name[0]));
+    element_name[0] = static_cast<char>(cmsysString_toupper(element_name[0]));
     xml.StartElement(element_name);
     std::vector<std::string> keys = root.getMemberNames();
     for (auto const& key : keys) {
@@ -3748,7 +3872,7 @@ bool cmCTest::ConvertInstrumentationJSONFileToXML(std::string const& fpath,
       }
       // Truncate the full command line if verbose instrumentation
       // was not requested.
-      if (key == "command" && !this->GetUseVerboseInstrumentation()) {
+      if (key == "command" && !verboseCommands) {
         std::string command_str = root[key].asString();
         std::string truncated = command_str.substr(0, command_str.find(' '));
         if (command_str != truncated) {
@@ -3766,7 +3890,8 @@ bool cmCTest::ConvertInstrumentationJSONFileToXML(std::string const& fpath,
   std::vector<std::string> keys = dynamic_information.getMemberNames();
   for (auto const& key : keys) {
     std::string measurement_name = key;
-    measurement_name[0] = static_cast<char>(std::toupper(measurement_name[0]));
+    measurement_name[0] =
+      static_cast<char>(cmsysString_toupper(measurement_name[0]));
 
     xml.StartElement("NamedMeasurement");
     xml.Attribute("type", "numeric/double");

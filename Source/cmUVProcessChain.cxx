@@ -12,6 +12,8 @@
 
 #include <cm3p/uv.h>
 
+#include "cmsys/Process.h"
+
 #include "cm_fileno.hxx"
 
 #include "cmGetPipes.h"
@@ -21,7 +23,7 @@ struct cmUVProcessChain::InternalData
 {
   struct StreamData
   {
-    int BuiltinStream = -1;
+    cm::uv_pipe_ptr BuiltinStream;
     uv_stdio_container_t Stdio;
   };
 
@@ -58,6 +60,7 @@ struct cmUVProcessChain::InternalData
     cmUVProcessChainBuilder::ProcessConfiguration const& config, bool first,
     bool last);
   void Finish();
+  void Terminate();
 };
 
 cmUVProcessChainBuilder::cmUVProcessChainBuilder() = default;
@@ -156,6 +159,13 @@ cmUVProcessChainBuilder& cmUVProcessChainBuilder::SetWorkingDirectory(
   return *this;
 }
 
+cmUVProcessChainBuilder& cmUVProcessChainBuilder::SetEnvironment(
+  std::vector<std::string> env)
+{
+  this->Environment = std::move(env);
+  return *this;
+}
+
 cmUVProcessChainBuilder& cmUVProcessChainBuilder::SetDetached()
 {
   this->Detached = true;
@@ -216,6 +226,44 @@ bool cmUVProcessChain::InternalData::Prepare(
       break;
   }
 
+  auto const& output =
+    this->Builder->Stdio[cmUVProcessChainBuilder::Stream_OUTPUT];
+  auto& outputData = this->OutputStreamData;
+  switch (output.Type) {
+    case cmUVProcessChainBuilder::None:
+      outputData.Stdio.flags = UV_IGNORE;
+      break;
+
+    case cmUVProcessChainBuilder::Builtin: {
+      int pipeFd[2];
+      if (cmGetPipes(pipeFd) < 0) {
+        return false;
+      }
+
+      if (outputData.BuiltinStream.init(*this->Loop, 0) < 0) {
+        return false;
+      }
+      if (uv_pipe_open(outputData.BuiltinStream, pipeFd[0]) < 0) {
+        return false;
+      }
+
+      if (this->TempOutputPipe.init(*this->Loop, 0) < 0) {
+        return false;
+      }
+      if (uv_pipe_open(this->TempOutputPipe, pipeFd[1]) < 0) {
+        return false;
+      }
+
+      outputData.Stdio.flags = UV_INHERIT_FD;
+      outputData.Stdio.data.fd = pipeFd[1];
+    } break;
+
+    case cmUVProcessChainBuilder::External:
+      outputData.Stdio.flags = UV_INHERIT_FD;
+      outputData.Stdio.data.fd = output.FileDescriptor;
+      break;
+  }
+
   auto const& error =
     this->Builder->Stdio[cmUVProcessChainBuilder::Stream_ERROR];
   auto& errorData = this->ErrorStreamData;
@@ -225,66 +273,37 @@ bool cmUVProcessChain::InternalData::Prepare(
       break;
 
     case cmUVProcessChainBuilder::Builtin: {
-      int pipeFd[2];
-      if (cmGetPipes(pipeFd) < 0) {
-        return false;
-      }
-
-      errorData.BuiltinStream = pipeFd[0];
-      errorData.Stdio.flags = UV_INHERIT_FD;
-      errorData.Stdio.data.fd = pipeFd[1];
-
-      if (this->TempErrorPipe.init(*this->Loop, 0) < 0) {
-        return false;
-      }
-      if (uv_pipe_open(this->TempErrorPipe, errorData.Stdio.data.fd) < 0) {
-        return false;
-      }
-
-      break;
-    }
-
-    case cmUVProcessChainBuilder::External:
-      errorData.Stdio.flags = UV_INHERIT_FD;
-      errorData.Stdio.data.fd = error.FileDescriptor;
-      break;
-  }
-
-  auto const& output =
-    this->Builder->Stdio[cmUVProcessChainBuilder::Stream_OUTPUT];
-  auto& outputData = this->OutputStreamData;
-  switch (output.Type) {
-    case cmUVProcessChainBuilder::None:
-      outputData.Stdio.flags = UV_IGNORE;
-      break;
-
-    case cmUVProcessChainBuilder::Builtin:
       if (this->Builder->MergedBuiltinStreams) {
-        outputData.BuiltinStream = errorData.BuiltinStream;
-        outputData.Stdio.flags = UV_INHERIT_FD;
-        outputData.Stdio.data.fd = errorData.Stdio.data.fd;
+        errorData.Stdio.flags = UV_INHERIT_FD;
+        errorData.Stdio.data.fd = outputData.Stdio.data.fd;
       } else {
         int pipeFd[2];
         if (cmGetPipes(pipeFd) < 0) {
           return false;
         }
 
-        outputData.BuiltinStream = pipeFd[0];
-        outputData.Stdio.flags = UV_INHERIT_FD;
-        outputData.Stdio.data.fd = pipeFd[1];
+        if (errorData.BuiltinStream.init(*this->Loop, 0) < 0) {
+          return false;
+        }
+        if (uv_pipe_open(errorData.BuiltinStream, pipeFd[0]) < 0) {
+          return false;
+        }
 
-        if (this->TempOutputPipe.init(*this->Loop, 0) < 0) {
+        if (this->TempErrorPipe.init(*this->Loop, 0) < 0) {
           return false;
         }
-        if (uv_pipe_open(this->TempOutputPipe, outputData.Stdio.data.fd) < 0) {
+        if (uv_pipe_open(this->TempErrorPipe, pipeFd[1]) < 0) {
           return false;
         }
+
+        errorData.Stdio.flags = UV_INHERIT_FD;
+        errorData.Stdio.data.fd = pipeFd[1];
       }
-      break;
+    } break;
 
     case cmUVProcessChainBuilder::External:
-      outputData.Stdio.flags = UV_INHERIT_FD;
-      outputData.Stdio.data.fd = output.FileDescriptor;
+      errorData.Stdio.flags = UV_INHERIT_FD;
+      errorData.Stdio.data.fd = error.FileDescriptor;
       break;
   }
 
@@ -358,6 +377,16 @@ void cmUVProcessChain::InternalData::SpawnProcess(
     options.cwd = this->Builder->WorkingDirectory.c_str();
   }
 
+  auto env = std::vector<char const*>{};
+  if (!this->Builder->Environment.empty()) {
+    env.reserve(this->Builder->Environment.size() + 1);
+    for (auto const& var : this->Builder->Environment) {
+      env.push_back(var.c_str());
+    }
+    env.push_back(nullptr);
+    options.env = const_cast<char**>(env.data());
+  }
+
   std::array<uv_stdio_container_t, 3> stdio;
   if (first) {
     stdio[0] = this->InputStreamData.Stdio;
@@ -403,6 +432,15 @@ void cmUVProcessChain::InternalData::Finish()
   this->Valid = true;
 }
 
+void cmUVProcessChain::InternalData::Terminate()
+{
+  for (std::unique_ptr<ProcessData> const& p : this->Processes) {
+    if (!p->ProcessStatus.Finished) {
+      cmsysProcess_KillPID(static_cast<unsigned long>(p->Process->pid));
+    }
+  }
+}
+
 cmUVProcessChain::cmUVProcessChain()
   : Data(cm::make_unique<InternalData>())
 {
@@ -427,12 +465,12 @@ uv_loop_t& cmUVProcessChain::GetLoop()
   return *this->Data->Loop;
 }
 
-int cmUVProcessChain::OutputStream()
+uv_stream_t* cmUVProcessChain::OutputStream()
 {
   return this->Data->OutputStreamData.BuiltinStream;
 }
 
-int cmUVProcessChain::ErrorStream()
+uv_stream_t* cmUVProcessChain::ErrorStream()
 {
   return this->Data->ErrorStreamData.BuiltinStream;
 }
@@ -454,7 +492,7 @@ bool cmUVProcessChain::Wait(uint64_t milliseconds)
         auto* timeoutPtr = static_cast<bool*>(handle->data);
         *timeoutPtr = true;
       },
-      milliseconds, 0);
+      milliseconds, 0, cm::uv_update_time::yes);
   }
 
   while (!timeout &&
@@ -485,6 +523,11 @@ cmUVProcessChain::Status const& cmUVProcessChain::GetStatus(
 bool cmUVProcessChain::Finished() const
 {
   return this->Data->ProcessesCompleted >= this->Data->Processes.size();
+}
+
+void cmUVProcessChain::Terminate()
+{
+  this->Data->Terminate();
 }
 
 std::pair<cmUVProcessChain::ExceptionCode, std::string>
@@ -564,7 +607,7 @@ cmUVProcessChain::Status::GetException() const
       case STATUS_NO_MEMORY:
       default: {
         char buf[256];
-        snprintf(buf, sizeof(buf), "Exit code 0x%x\n",
+        snprintf(buf, sizeof(buf), "Exit code 0x%x",
                  static_cast<unsigned int>(this->ExitStatus));
         return std::make_pair(ExceptionCode::Other, buf);
       }

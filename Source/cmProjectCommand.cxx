@@ -16,8 +16,8 @@
 
 #include "cmArgumentParser.h"
 #include "cmArgumentParserTypes.h"
+#include "cmDiagnostics.h"
 #include "cmExecutionStatus.h"
-#include "cmExperimental.h"
 #include "cmList.h"
 #include "cmMakefile.h"
 #include "cmMessageType.h"
@@ -38,6 +38,7 @@ struct ProjectArguments : ArgumentParser::ParseResult
 {
   cm::optional<std::string> Version;
   cm::optional<std::string> CompatVersion;
+  cm::optional<std::string> License;
   cm::optional<std::string> Description;
   cm::optional<std::string> HomepageURL;
   cm::optional<ArgumentParser::MaybeEmpty<std::vector<std::string>>> Languages;
@@ -67,27 +68,22 @@ bool cmProjectCommand(std::vector<std::string> const& args,
   parser.BindKeywordMissingValue(missingValueKeywords)
     .BindParsedKeywords(parsedKeywords)
     .Bind("VERSION"_s, prArgs.Version)
+    .Bind("COMPAT_VERSION"_s, prArgs.CompatVersion)
+    .Bind("SPDX_LICENSE"_s, prArgs.License)
     .Bind("DESCRIPTION"_s, prArgs.Description)
     .Bind("HOMEPAGE_URL"_s, prArgs.HomepageURL)
     .Bind("LANGUAGES"_s, prArgs.Languages);
-
-  cmMakefile& mf = status.GetMakefile();
-  bool enableCompatVersion = cmExperimental::HasSupportEnabled(
-    mf, cmExperimental::Feature::ExportPackageInfo);
-
-  if (enableCompatVersion) {
-    parser.Bind("COMPAT_VERSION"_s, prArgs.CompatVersion);
-  }
 
   if (args.empty()) {
     status.SetError("PROJECT called with incorrect number of arguments");
     return false;
   }
 
+  cmMakefile& mf = status.GetMakefile();
   std::string const& projectName = args[0];
   if (parser.HasKeyword(projectName)) {
-    mf.IssueMessage(
-      MessageType::AUTHOR_WARNING,
+    mf.IssueDiagnostic(
+      cmDiagnostics::CMD_AUTHOR,
       cmStrCat(
         "project() called with '", projectName,
         "' as first argument. The first parameter should be the project name, "
@@ -99,8 +95,8 @@ bool cmProjectCommand(std::vector<std::string> const& args,
 
   if (mf.IsRootMakefile() &&
       !mf.GetDefinition("CMAKE_MINIMUM_REQUIRED_VERSION")) {
-    mf.IssueMessage(
-      MessageType::AUTHOR_WARNING,
+    mf.IssueDiagnostic(
+      cmDiagnostics::CMD_AUTHOR,
       "cmake_minimum_required() should be called prior to this top-level "
       "project() call. Please see the cmake-commands(7) manual for usage "
       "documentation of both commands.");
@@ -271,7 +267,7 @@ bool cmProjectCommand(std::vector<std::string> const& args,
   // Note, this intentionally doesn't touch cache variables as the legacy
   // behavior did not modify cache
   auto checkAndClearVariables = [&](cm::string_view var) {
-    std::vector<std::string> vv = { "PROJECT_", cmStrCat(projectName, "_") };
+    std::vector<std::string> vv = { "PROJECT_", cmStrCat(projectName, '_') };
     if (mf.IsRootMakefile()) {
       vv.push_back("CMAKE_PROJECT_");
     }
@@ -303,6 +299,7 @@ bool cmProjectCommand(std::vector<std::string> const& args,
   }
 
   createVariables("COMPAT_VERSION"_s, prArgs.CompatVersion.value_or(""));
+  createVariables("SPDX_LICENSE"_s, prArgs.License.value_or(""));
   createVariables("DESCRIPTION"_s, prArgs.Description.value_or(""));
   createVariables("HOMEPAGE_URL"_s, prArgs.HomepageURL.value_or(""));
 

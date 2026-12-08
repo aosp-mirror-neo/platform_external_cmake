@@ -8,7 +8,7 @@ GenerateExportHeader
 This module provides commands for generating a header file containing
 preprocessor macro definitions to control C/C++ symbol visibility.
 
-Load this module in CMake project with:
+Load this module in a CMake project with:
 
 .. code-block:: cmake
 
@@ -258,11 +258,9 @@ library's other public headers:
         FILES example.h
       FILE_SET generated_headers
         TYPE HEADERS
-        BASE_DIRS $<TARGET_PROPERTY:example,BINARY_DIR>
+        BASE_DIRS ${CMAKE_CURRENT_BINARY_DIR}
         FILES ${CMAKE_CURRENT_BINARY_DIR}/example_export.h
   )
-
-  target_include_directories(example PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
   install(
     TARGETS example

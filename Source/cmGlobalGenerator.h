@@ -5,6 +5,7 @@
 #include "cmConfigure.h" // IWYU pragma: keep
 
 #include <cstddef>
+#include <functional>
 #include <iosfwd>
 #include <map>
 #include <memory>
@@ -23,8 +24,10 @@
 #include "cmBuildOptions.h"
 #include "cmCustomCommandLines.h"
 #include "cmDuration.h"
+#include "cmExportFileGenerator.h"
 #include "cmExportSet.h"
 #include "cmLocalGenerator.h"
+#include "cmSbomBuilder.h"
 #include "cmStateSnapshot.h"
 #include "cmStateTypes.h"
 #include "cmStringAlgorithms.h"
@@ -32,6 +35,7 @@
 #include "cmTarget.h"
 #include "cmTargetDepend.h"
 #include "cmValue.h"
+#include "cmXcFramework.h"
 
 #if !defined(CMAKE_BOOTSTRAP)
 #  include <cm3p/json/value.h>
@@ -44,9 +48,12 @@
 enum class cmDepfileFormat;
 enum class codecvt_Encoding;
 
+class cmBuildArgs;
 class cmDirectoryId;
 class cmExportBuildFileGenerator;
 class cmExternalMakefileProjectGenerator;
+class cmBuildSbomGenerator;
+class cmInstallSbomGenerator;
 class cmGeneratorTarget;
 class cmInstallRuntimeDependencySet;
 class cmLinkLineComputer;
@@ -107,6 +114,11 @@ class cmGlobalGenerator
 {
 public:
   using LocalGeneratorVector = std::vector<std::unique_ptr<cmLocalGenerator>>;
+  enum class BuildTryCompile
+  {
+    No,
+    Yes,
+  };
 
   //! Free any memory allocated with the GlobalGenerator
   cmGlobalGenerator(cmake* cm);
@@ -173,6 +185,8 @@ public:
     return false;
   }
 
+  virtual bool SupportsCustomObjectNames() const { return true; }
+
   virtual bool SupportsBuildDatabase() const { return false; }
   bool AddBuildDatabaseTargets();
   void AddBuildDatabaseFile(std::string const& lang, std::string const& config,
@@ -230,19 +244,14 @@ public:
   void ResolveLanguageCompiler(std::string const& lang, cmMakefile* mf,
                                bool optional) const;
 
-  /**
-   * Try to determine system information, get it from another generator
-   */
-  void EnableLanguagesFromGenerator(cmGlobalGenerator* gen, cmMakefile* mf);
-
+  void SetupTryCompile(cmGlobalGenerator* gen, cmMakefile* mf);
   /**
    * Try running cmake and building a file. This is used for dynamically
    * loaded commands, not as part of the usual build process.
    */
-  int TryCompile(int jobs, std::string const& srcdir,
-                 std::string const& bindir, std::string const& projectName,
-                 std::string const& targetName, bool fast, std::string& output,
-                 cmMakefile* mf);
+  int TryCompile(int jobs, std::string const& bindir,
+                 std::string const& projectName, std::string const& targetName,
+                 bool fast, std::string& output, cmMakefile* mf);
 
   /**
    * Build a file given the following information. This is a more direct call
@@ -250,14 +259,13 @@ public:
    * empty then all is assumed. clean indicates if a "make clean" should be
    * done first.
    */
-  int Build(int jobs, std::string const& srcdir, std::string const& bindir,
-            std::string const& projectName,
-            std::vector<std::string> const& targetNames, std::ostream& ostr,
-            std::string const& makeProgram, std::string const& config,
-            cmBuildOptions const& buildOptions, bool verbose,
-            cmDuration timeout, cmSystemTools::OutputOption outputMode,
-            std::vector<std::string> const& nativeOptions =
-              std::vector<std::string>());
+  int Build(
+    cmBuildArgs const& buildArgs, std::vector<std::string> const& targetNames,
+    std::ostream& ostr, std::string const& makeProgram,
+    std::string const& config, cmBuildOptions buildOptions, cmDuration timeout,
+    cmSystemTools::OutputOption outputMode,
+    std::vector<std::string> const& nativeOptions = std::vector<std::string>(),
+    BuildTryCompile isInTryCompile = BuildTryCompile::No);
 
   /**
    * Open a generated IDE project given the following information.
@@ -273,8 +281,9 @@ public:
     std::string const& makeProgram, std::string const& projectName,
     std::string const& projectDir, std::vector<std::string> const& targetNames,
     std::string const& config, int jobs, bool verbose,
-    cmBuildOptions const& buildOptions = cmBuildOptions(),
-    std::vector<std::string> const& makeOptions = std::vector<std::string>());
+    cmBuildOptions buildOptions = cmBuildOptions(),
+    std::vector<std::string> const& makeOptions = std::vector<std::string>(),
+    BuildTryCompile isInTryCompile = BuildTryCompile::No);
 
   virtual void PrintBuildCommandAdvice(std::ostream& os, int jobs) const;
 
@@ -351,15 +360,17 @@ public:
   bool GetToolSupportsColor() const { return this->ToolSupportsColor; }
 
   //! return the language for the given extension
-  std::string GetLanguageFromExtension(char const* ext) const;
+  cm::string_view GetLanguageFromExtension(cm::string_view ext) const;
   //! is an extension to be ignored
-  bool IgnoreFile(char const* ext) const;
+  bool IgnoreFile(cm::string_view ext) const;
   //! What is the preference for linkers and this language (None or Preferred)
   int GetLinkerPreference(std::string const& lang) const;
   //! What is the object file extension for a given source file?
   std::string GetLanguageOutputExtension(cmSourceFile const&) const;
   //! What is the object file extension for a given language?
   std::string GetLanguageOutputExtension(std::string const& lang) const;
+  //! What is the object file extension for a given --emit option in Rust?
+  std::string GetRustEmitOutputExtension(std::string const& emitValue) const;
 
   //! What is the configurations directory variable called?
   virtual char const* GetCMakeCFGIntDir() const { return "."; }
@@ -525,7 +536,7 @@ public:
   // what targets does the specified target depend on directly
   // via a target_link_libraries or add_dependencies
   TargetDependSet const& GetTargetDirectDepends(
-    cmGeneratorTarget const* target);
+    cmGeneratorTarget const* target) const;
 
   // Return true if target 'l' occurs before 'r' in a global ordering
   // of targets that respects inter-target dependencies.
@@ -562,6 +573,8 @@ public:
   virtual bool IsVisualStudioAtLeast10() const { return false; }
 
   virtual bool IsNinja() const { return false; }
+
+  virtual bool IsFastbuild() const { return false; }
 
   /** Return true if we know the exact location of object files for the given
      cmTarget. If false, store the reason in the given string. This is
@@ -622,12 +635,79 @@ public:
   {
     return this->BuildExportSets;
   }
+  /** Scan all build-tree exports in the project and report which of them
+   *  reference `target`.  Used both by cmExportBuildFileGenerator (to resolve
+   *  out-of-export link references) and by cmSbomBuilder (to record which
+   *  export sets a target appears in for SBOM dependency tracking).  */
+  cmExportFileGenerator::ExportInfo FindBuildExportInfo(
+    cmGeneratorTarget const* target) const;
+
+  /** Same as FindBuildExportInfo, but searches install-tree export sets
+   *  (those registered via install(EXPORT ...)). */
+  cmExportFileGenerator::ExportInfo FindInstallExportInfo(
+    cmGeneratorTarget const* target) const;
+
+  /** Scan all build-tree SBOMs and report which of them cover `target`. */
+  cmSbomBuilder::SbomInfo FindBuildSbomInfo(
+    cmGeneratorTarget const* target) const;
+
+  /** Same as FindBuildSbomInfo, but searches install-tree SBOMs. */
+  cmSbomBuilder::SbomInfo FindInstallSbomInfo(
+    cmGeneratorTarget const* target) const;
   void AddBuildExportSet(cmExportBuildFileGenerator* gen);
   void AddBuildExportExportSet(cmExportBuildFileGenerator* gen);
+  void AddBuildSbomGenerator(cmBuildSbomGenerator* gen);
+  std::vector<cmBuildSbomGenerator*> const& GetBuildSbomGenerators() const
+  {
+    return this->BuildSbomGenerators;
+  }
+
+  // Project-wide registry of install(SBOM) generators.
+  void AddInstallSbomGenerator(cmInstallSbomGenerator const* gen);
+  std::vector<cmInstallSbomGenerator const*> const& GetInstallSbomGenerators()
+    const
+  {
+    return this->InstallSbomGenerators;
+  }
+
   bool IsExportedTargetsFile(std::string const& filename) const;
+
+  /** True if any registered cmBuildSbomGenerator already targets this
+   *  output file path.  Used to diagnose duplicate `export(SBOM ...)`
+   *  calls that would otherwise silently clobber each other's output. */
+  bool IsBuildSbomFile(std::string const& filepath) const;
+
+  /** True if any registered cmInstallSbomGenerator already targets this
+   *  install file path (DESTINATION + filename).  Used to diagnose
+   *  duplicate `install(SBOM ...)` calls that would otherwise silently
+   *  clobber each other at install time. */
+  bool IsInstallSbomFile(std::string const& filepath) const;
+
   cmExportBuildFileGenerator* GetExportedTargetsFile(
     std::string const& filename) const;
   void AddCMP0068WarnTarget(std::string const& target);
+
+  virtual bool SupportsShortObjectNames() const;
+  bool UseShortObjectNames(
+    cmStateEnums::IntermediateDirKind kind =
+      cmStateEnums::IntermediateDirKind::ObjectFiles) const;
+  virtual std::string GetShortBinaryOutputDir() const;
+  std::string ComputeTargetShortName(std::string const& bindir,
+                                     std::string const& targetName) const;
+  struct TargetDirectoryRegistration
+  {
+    TargetDirectoryRegistration() = default;
+    TargetDirectoryRegistration(cmGeneratorTarget const* t, bool w)
+      : CollidesWith(t)
+      , Warned(w)
+    {
+    }
+
+    cmGeneratorTarget const* CollidesWith = nullptr;
+    bool Warned = false;
+  };
+  TargetDirectoryRegistration& RegisterTargetDirectory(
+    cmGeneratorTarget const* tgt, std::string const& targetDir) const;
 
   virtual void ComputeTargetObjectDirectory(cmGeneratorTarget* gt) const;
 
@@ -682,18 +762,26 @@ public:
     return configs;
   }
 
+  bool ShouldWarnCMP0210(std::string const& lang);
+
   bool ShouldWarnExperimental(cm::string_view featureName,
                               cm::string_view featureUuid);
 
+  cm::optional<cmXcFrameworkPlist> GetXcFrameworkPListContent(
+    std::string const& path) const;
+  void SetXcFrameworkPListContent(std::string const& path,
+                                  cmXcFrameworkPlist const& content);
+
 protected:
-  // for a project collect all its targets by following depend
-  // information, and also collect all the targets
-  void GetTargetSets(TargetDependSet& projectTargets,
-                     TargetDependSet& originalTargets, cmLocalGenerator* root,
-                     std::vector<cmLocalGenerator*>& generators);
+  /** Get all targets produced under the given root, plus the transitive
+      closure of targets on which they depend, possibly from other dirs.  */
+  TargetDependSet GetTargetsForProject(
+    cmLocalGenerator const* root,
+    std::vector<cmLocalGenerator*> const& generators) const;
+
   bool IsRootOnlyTarget(cmGeneratorTarget* target) const;
   void AddTargetDepends(cmGeneratorTarget const* target,
-                        TargetDependSet& projectTargets);
+                        TargetDependSet& projectTargets) const;
   void SetLanguageEnabledFlag(std::string const& l, cmMakefile* mf);
   void SetLanguageEnabledMaps(std::string const& l, cmMakefile* mf);
   void FillExtensionToLanguageMap(std::string const& l, cmMakefile* mf);
@@ -712,7 +800,7 @@ protected:
 
   virtual bool CheckALLOW_DUPLICATE_CUSTOM_TARGETS() const;
 
-  bool ApplyCXXStdTargets();
+  bool ApplyCXXStdTarget();
   bool DiscoverSyntheticTargets();
 
   bool AddHeaderSetVerification();
@@ -781,6 +869,8 @@ protected:
   cmExportSetMap ExportSets;
   std::map<std::string, cmExportBuildFileGenerator*> BuildExportSets;
   std::map<std::string, cmExportBuildFileGenerator*> BuildExportExportSets;
+  std::vector<cmBuildSbomGenerator*> BuildSbomGenerators;
+  std::vector<cmInstallSbomGenerator const*> InstallSbomGenerators;
 
   std::map<std::string, std::string> AliasTargets;
 
@@ -797,11 +887,20 @@ private:
     std::unordered_map<std::string, cmGeneratorTarget*>;
   using MakefileMap = std::unordered_map<std::string, cmMakefile*>;
   using LocalGeneratorMap = std::unordered_map<std::string, cmLocalGenerator*>;
+  using TargetDirectoryRegistrationMap =
+    std::map<cmGeneratorTarget const*, TargetDirectoryRegistration>;
+  using TargetDirectoryMap =
+    std::unordered_map<std::string, std::set<cmGeneratorTarget const*>>;
   // Map efficiently from target name to cmTarget instance.
   // Do not use this structure for looping over all targets.
   // It contains both normal and globally visible imported targets.
   TargetMap TargetSearchIndex;
   GeneratorTargetMap GeneratorTargetSearchIndex;
+
+  // Map from target to a directory registration.
+  mutable TargetDirectoryRegistrationMap TargetDirectoryRegistrations;
+  // Map from target directories to targets using it.
+  mutable TargetDirectoryMap TargetDirectories;
 
   // Map efficiently from source directory path to cmMakefile instance.
   // Do not use this structure for looping over all directories.
@@ -818,14 +917,17 @@ private:
   std::map<cmGeneratorTarget const*, size_t> TargetOrderIndex;
 
   cmMakefile* TryCompileOuterMakefile;
-  // If you add a new map here, make sure it is copied
-  // in EnableLanguagesFromGenerator
   std::map<std::string, bool> IgnoreExtensions;
-  std::set<std::string> LanguagesReady; // Ready for try_compile
+  std::set<std::string> LanguagesReadyForTryCompile;
   std::set<std::string> LanguagesInProgress;
   std::map<std::string, std::string> OutputExtensions;
   std::map<std::string, std::string> LanguageToOutputExtension;
+  std::map<std::string, std::string> RustEmitToOutputExtension;
+#if __cplusplus >= 201402L || defined(_MSVC_LANG) && _MSVC_LANG >= 201402L
+  std::map<std::string, std::string, std::less<void>> ExtensionToLanguage;
+#else
   std::map<std::string, std::string> ExtensionToLanguage;
+#endif
   std::map<std::string, int> LanguageToLinkerPreference;
 
 #if !defined(CMAKE_BOOTSTRAP)
@@ -858,7 +960,7 @@ private:
   void CheckTargetLinkLibraries() const;
   bool CheckTargetsForMissingSources() const;
   bool CheckTargetsForType() const;
-  bool CheckTargetsForPchCompilePdb() const;
+  void MarkTargetsForPchReuse() const;
 
   void CreateLocalGenerators();
 
@@ -906,11 +1008,16 @@ private:
   };
   std::map<std::string, DirectoryContent> DirectoryContentMap;
 
+  // Cache parsed PList files
+  std::map<std::string, cmXcFrameworkPlist> XcFrameworkPListContentMap;
+
   // Set of binary directories on disk.
   std::set<std::string> BinaryDirectories;
 
   // track targets to issue CMP0068 warning for.
   std::set<std::string> CMP0068WarnTargets;
+
+  std::unordered_set<std::string> WarnedCMP0210Languages;
 
   std::unordered_set<std::string> WarnedExperimental;
 
@@ -940,6 +1047,15 @@ private:
     std::map<std::string, PerLanguageModuleDatabases>;
   PerConfigModuleDatabases PerConfigModuleDbs;
   PerLanguageModuleDatabases PerLanguageModuleDbs;
+
+  enum class IntermediateDirStrategy
+  {
+    Full,
+    Short,
+  };
+  IntermediateDirStrategy IntDirStrategy = IntermediateDirStrategy::Full;
+  IntermediateDirStrategy QtAutogenIntDirStrategy =
+    IntermediateDirStrategy::Full;
 
 protected:
   float FirstTimeProgress;

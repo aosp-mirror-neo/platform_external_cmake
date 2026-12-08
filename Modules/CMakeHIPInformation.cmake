@@ -55,11 +55,6 @@ if(NOT CMAKE_HIP_COMPILER_LAUNCHER AND DEFINED ENV{CMAKE_HIP_COMPILER_LAUNCHER})
     CACHE STRING "Compiler launcher for HIP.")
 endif()
 
-if(NOT CMAKE_HIP_LINKER_LAUNCHER AND DEFINED ENV{CMAKE_HIP_LINKER_LAUNCHER})
-  set(CMAKE_HIP_LINKER_LAUNCHER "$ENV{CMAKE_HIP_LINKER_LAUNCHER}"
-          CACHE STRING "Linker launcher for HIP.")
-endif()
-
 include(CMakeCommonLanguageInclude)
 _cmake_common_language_platform_flags(HIP)
 
@@ -68,6 +63,13 @@ _cmake_common_language_platform_flags(HIP)
 # CMAKE_HIP_CREATE_SHARED_MODULE
 # CMAKE_HIP_COMPILE_OBJECT
 # CMAKE_HIP_LINK_EXECUTABLE
+
+# For spirv platform (chipStar), set compile and link commands
+if(CMAKE_HIP_PLATFORM STREQUAL "spirv")
+  include(Internal/CMakeChipStarHIP)
+  _cmake_chipstar_set_compiler_flags()
+  _cmake_chipstar_set_link_commands()
+endif()
 
 # create a shared library
 if(NOT CMAKE_HIP_CREATE_SHARED_LIBRARY)

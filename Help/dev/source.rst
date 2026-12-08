@@ -61,6 +61,11 @@ are accessible under the ``cm/`` directory.  The headers under ``cm/`` can
 be used in place of the standard ones when extended features are needed.
 For example ``<cm/memory>`` can be used in place of ``<memory>``.
 
+The class ``cm::filesystem::path``, from the ``<cm/filesystem>`` header, is
+fully compatible with the class ``std::filesystem::path`` regarding the API but
+is a specific implementation (derived from the ``std::filesystem::path`` class)
+to ensure a behavior independent of the current locale.
+
 Available features are:
 
 * From ``C++14``:
@@ -111,7 +116,8 @@ Available features are:
     ``cm::shared_lock``
 
   * ``<cm/type_traits>``:
-    ``cm::enable_if_t``
+    ``cm::conditional_t``, ``cm::decay_t``, ``cm::enable_if_t``,
+    ``cm::remove_cv_t``, ``cm::remove_reference_t``
 
   * ``<cm/unordered_map>``:
     ``cm::cbegin``, ``cm::cend``, ``cm::rbegin``, ``cm::rend``,
@@ -169,7 +175,7 @@ Available features are:
 
   * ``<cm/type_traits>``:
     ``cm::bool_constant``, ``cm::invoke_result_t``, ``cm::invoke_result``,
-    ``cm::void_t``
+    ``cm::is_same_v``, ``cm::void_t``
 
   * ``<cm/unordered_map>``:
     ``cm::size``, ``cm::empty``, ``cm::data``
@@ -202,6 +208,9 @@ Available features are:
 
   * ``<cm/map>`` :
     ``cm::erase_if``, ``cm::ssize``
+
+  * ``<cm/ranges>``:
+    ``cm::ranges::views::keys``, ``cm::ranges::views::values``
 
   * ``<cm/set>`` :
     ``cm::erase_if``, ``cm::ssize``
@@ -238,6 +247,14 @@ These are:
   * ``cm::contains``:
     Checks if element or key is contained in container.
 
+  * ``cm::keys``
+    Extract keys from associative container or sequence container with tuple as
+    element
+
+  * ``cm::values``
+    Extract values from associative container or sequence container with tuple as
+    element
+
 * ``<cmext/enum_set>``
 
   * ``cm::enum_set``:
@@ -245,7 +262,7 @@ These are:
 
 * ``<cmext/iterator>``:
 
-  * ``cm::is_terator``:
+  * ``cm::is_iterator``:
     Checks if a type is an iterator type.
 
   * ``cm::is_input_iterator``:
@@ -268,6 +285,12 @@ These are:
     Apply a ``dynamic_cast`` to a smart pointer.
 
 * ``<cmext/type_traits>``:
+
+  * ``cm::is_pair``:
+    Checks if a type is a std::pair<> type.
+
+  * ``cm::is_tuple``:
+    Checks if a type is a std::tuple<> type.
 
   * ``cm::is_container``:
     Checks if a type is a container type.
@@ -305,6 +328,15 @@ smart pointer such as ``std::unique_ptr`` or ``std::shared_ptr``.
 It is allowed to pass raw pointers between objects to enable objects sharing.
 A raw pointer **must** not be deleted. Only the object(s) owning the smart
 pointer are allowed to delete dynamically allocated memory.
+
+CMake Module/Script Style
+=========================
+
+``execute_process`` should capture ``RESULT_VARIABLE`` to avoid
+unexpected termination of CMake in case the user or project has set
+``CMAKE_EXECUTE_PROCESS_COMMAND_ERROR_IS_FATAL`` to a value other than
+``NONE``.  Output should be captured for both stdout and stderr by using
+``OUTPUT_VARIABLE``/``OUTPUT_QUIET`` and ``ERROR_VARIABLE``/``ERROR_QUIET``.
 
 Third Parties
 =============

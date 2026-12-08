@@ -1,8 +1,6 @@
 cmake_minimum_required(VERSION 3.31)
 project(FindPackageCpsTest)
 
-set(CMAKE_EXPERIMENTAL_FIND_CPS_PACKAGES "e82e467b-f997-4464-8ace-b00808fff261")
-
 # Protect tests from running inside the default install prefix.
 set(CMAKE_INSTALL_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/NotDefaultPrefix")
 
@@ -29,6 +27,13 @@ function(expect PACKAGE VAR OP VALUE WHAT)
   endif()
 endfunction()
 
+function(expect_property TARGET PROPERTY DESCRIPTION EXPECTED)
+  get_target_property(actual ${TARGET} ${PROPERTY})
+  if(NOT "${actual}" STREQUAL "${EXPECTED}")
+    message(SEND_ERROR "${TARGET} has wrong ${DESCRIPTION} '${actual}' !")
+  endif()
+endfunction()
+
 function(test_version PACKAGE LITERAL COUNT MAJOR MINOR PATCH TWEAK)
   if(NOT ${PACKAGE}_FOUND)
     message(SEND_ERROR "${PACKAGE} not found !")
@@ -45,6 +50,13 @@ endfunction()
 function(test_unparsed_version PACKAGE VERSION)
   find_package(${PACKAGE} CONFIG)
   test_version(${PACKAGE} "${VERSION}" 0 0 0 0 0)
+endfunction()
+
+function(expect_global TARGET VALUE)
+  get_target_property(global "${TARGET}" IMPORTED_GLOBAL)
+  if((VALUE AND NOT global) OR (NOT VALUE AND global))
+    message(SEND_ERROR "${TARGET} has wrong IMPORTED_GLOBAL '${global}' !")
+  endif()
 endfunction()
 
 ###############################################################################
@@ -71,6 +83,7 @@ test_unparsed_version(CustomVersion "VII")
 
 ###############################################################################
 # Test finding a package whose CPS file is in the package prefix root.
+
 set(RootTest_DIR "${CMAKE_CURRENT_SOURCE_DIR}/RootTest")
 find_package(RootTest)
 if(NOT RootTest_FOUND)
@@ -90,6 +103,7 @@ foreach(CMAKE_FIND_PACKAGE_SORT_DIRECTION IN ITEMS "" ASC Bogus)
   unset(SortLib_VERSION)
 endforeach()
 
+
 set(SortLib_DIR "" CACHE FILEPATH "Wipe out find results for testing." FORCE)
 set(CMAKE_FIND_PACKAGE_SORT_ORDER NATURAL)
 set(CMAKE_FIND_PACKAGE_SORT_DIRECTION DEC)
@@ -100,12 +114,25 @@ endif()
 set(SortLib_DIR "" CACHE FILEPATH "Wipe out find results for testing." FORCE)
 unset(SortLib_VERSION)
 
+
 set(SortLib_DIR "" CACHE FILEPATH "Wipe out find results for testing." FORCE)
 FIND_PACKAGE(SortLib 4.0 CONFIG)
 IF (NOT "${SortLib_VERSION}" STREQUAL "4.0.0")
   message(SEND_ERROR "FIND_PACKAGE_SORT_ORDER gave up too soon! ${SortLib_VERSION}")
 endif()
 unset(SortLib_VERSION)
+
+
+set(SortLib_DIR "" CACHE FILEPATH "Wipe out find results for testing." FORCE)
+# Expected to default to 'NATURAL' and 'DEC'
+unset(CMAKE_FIND_PACKAGE_SORT_ORDER)
+unset(CMAKE_FIND_PACKAGE_SORT_DIRECTION)
+FIND_PACKAGE(SortLib CONFIG)
+IF (NOT "${SortLib_VERSION}" STREQUAL "3.10.1")
+  message(SEND_ERROR "FIND_PACKAGE_SORT_ORDER Default! ${SortLib_VERSION}")
+endif()
+unset(SortLib_VERSION)
+
 
 set(SortFramework_DIR "" CACHE FILEPATH "Wipe out find results for testing." FORCE)
 set(CMAKE_FIND_PACKAGE_SORT_ORDER NAME)
@@ -117,6 +144,7 @@ endif()
 set(SortLib_DIR "" CACHE FILEPATH "Wipe out find results for testing." FORCE)
 unset(SortFramework_VERSION)
 
+
 set(SortFramework_DIR "" CACHE FILEPATH "Wipe out find results for testing." FORCE)
 set(CMAKE_FIND_PACKAGE_SORT_ORDER NATURAL)
 set(CMAKE_FIND_PACKAGE_SORT_DIRECTION DEC)
@@ -126,6 +154,7 @@ if(NOT "${SortFramework_VERSION}" STREQUAL "3.10.1")
 endif()
 set(SortLib_DIR "" CACHE FILEPATH "Wipe out find results for testing." FORCE)
 unset(SortFramework_VERSION)
+
 
 unset(CMAKE_FIND_PACKAGE_SORT_ORDER)
 unset(CMAKE_FIND_PACKAGE_SORT_DIRECTION)
@@ -143,19 +172,27 @@ elseif(NOT TARGET Foo::RelativeTest)
 elseif(NOT TARGET Foo::Empty)
   message(SEND_ERROR "Foo::Empty missing !")
 else()
-  get_property(pt_includes
-    TARGET Foo::PrefixTest PROPERTY INTERFACE_INCLUDE_DIRECTORIES_DEFAULT)
-  if(NOT "${CMAKE_CURRENT_SOURCE_DIR}/include" PATH_EQUAL "${pt_includes}")
-    message(SEND_ERROR "Foo::PrefixTest has wrong includes '${pt_includes}' !")
-  endif()
-  set(pt_includes)
+  expect_property(
+    Foo::PrefixTest INTERFACE_INCLUDE_DIRECTORIES "includes"
+    "$<$<CONFIG:default>:${CMAKE_CURRENT_SOURCE_DIR}/include>")
 
-  get_property(rt_includes
-    TARGET Foo::RelativeTest PROPERTY INTERFACE_INCLUDE_DIRECTORIES_DEFAULT)
-  if(NOT "${CMAKE_CURRENT_SOURCE_DIR}/cps/../include" PATH_EQUAL "${rt_includes}")
-    message(SEND_ERROR "Foo::RelativeTest has wrong includes '${rt_includes}' !")
-  endif()
-  set(rt_includes)
+  expect_property(
+    Foo::RelativeTest INTERFACE_INCLUDE_DIRECTORIES "includes"
+    "$<$<CONFIG:default>:${CMAKE_CURRENT_SOURCE_DIR}/cps/../include>")
+
+  expect_global(Foo::Empty FALSE)
+endif()
+
+###############################################################################
+# Test importing into global scope.
+
+find_package(Global CONFIG GLOBAL)
+if(NOT Global_FOUND)
+  message(SEND_ERROR "Global not found !")
+elseif(NOT TARGET Global::Target)
+  message(SEND_ERROR "Global::Target missing !")
+else()
+  expect_global(Global::Target TRUE)
 endif()
 
 ###############################################################################
@@ -180,8 +217,23 @@ endif()
 
 find_package(RequiresTest CONFIG REQUIRED)
 
-add_library(requires-test STATIC requires-test.cxx)
+add_executable(requires-test requires-test.cxx)
 target_link_libraries(requires-test RequiresTest::Indirect)
+
+add_executable(requires-test-compile_only requires-test.cxx)
+target_link_libraries(requires-test-compile_only RequiresTest::CompileOnly)
+
+expect_property(
+  RequiresTest::Other INTERFACE_LINK_LIBRARIES
+  "link libraries" "every-config;$<$<CONFIG:test>:test-config>")
+
+expect_property(
+  RequiresTest::Other IMPORTED_LINK_DEPENDENT_LIBRARIES
+  "dyld requirements (any config)" "RequiresTest::Private1")
+
+expect_property(
+  RequiresTest::Other IMPORTED_LINK_DEPENDENT_LIBRARIES_TEST
+  "dyld requirements ('TEST' config)" "RequiresTest::Private2")
 
 ###############################################################################
 # Test importing of (language-specific) include paths.
@@ -229,6 +281,19 @@ elseif(NOT TARGET Bar::Target1)
   message(SEND_ERROR "Bar::Target1 missing !")
 elseif(NOT TARGET Bar::Target2)
   message(SEND_ERROR "Bar::Target2 missing !")
+endif()
+
+###############################################################################
+# Find some packages with malformatted dependencies.
+
+find_package(Bad1)
+if(NOT Bad1_FOUND)
+  message(SEND_ERROR "Bad1 not found !")
+endif()
+
+find_package(Bad2)
+if(NOT Bad2_FOUND)
+  message(SEND_ERROR "Bad2 not found !")
 endif()
 
 ###############################################################################
@@ -298,13 +363,15 @@ endif()
 find_package(DefaultConfigurationsTest)
 if(NOT DefaultConfigurationsTest_FOUND)
   message(SEND_ERROR "DefaultConfigurationsTest not found !")
-elseif(NOT TARGET DefaultConfigurationsTest::Target)
-  message(SEND_ERROR "DefaultConfigurationsTest::Target missing !")
+elseif(NOT TARGET DefaultConfigurationsTest::Target1)
+  message(SEND_ERROR "DefaultConfigurationsTest::Target1 missing !")
+elseif(NOT TARGET DefaultConfigurationsTest::Target2)
+  message(SEND_ERROR "DefaultConfigurationsTest::Target2 missing !")
 else()
-  get_property(dct_configs
-    TARGET DefaultConfigurationsTest::Target PROPERTY IMPORTED_CONFIGURATIONS)
-  if(NOT "${dct_configs}" STREQUAL "DEFAULT;TEST")
-    message(SEND_ERROR "DefaultConfigurationsTest::Target has wrong configurations '${dct_configs}' !")
-  endif()
-  set(dct_configs)
+  expect_property(
+    DefaultConfigurationsTest::Target1 IMPORTED_CONFIGURATIONS
+    "configurations" "DEFAULT;TEST")
+  expect_property(
+    DefaultConfigurationsTest::Target2 IMPORTED_CONFIGURATIONS
+    "configurations" "TEST")
 endif()

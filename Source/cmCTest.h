@@ -20,6 +20,7 @@
 #include "cmProcessOutput.h"
 
 class cmake;
+class cmCMakePresetsArgs;
 class cmGeneratedFileStream;
 class cmInstrumentation;
 class cmMakefile;
@@ -99,6 +100,13 @@ public:
   /** how many test to run at the same time */
   cm::optional<size_t> GetParallelLevel() const;
   void SetParallelLevel(cm::optional<size_t> level);
+
+  /**
+   * Check environment variables controlling CTest's behavior and update state
+   * accordingly, when the corresponding command-line toggles are unset.
+   * Returns false if there are errors during parsing.
+   */
+  bool UpdateStateFromEnvironment();
 
   unsigned long GetTestLoad() const;
   void SetTestLoad(unsigned long);
@@ -436,7 +444,6 @@ public:
   std::vector<std::string> GetCommandLineHttpHeaders() const;
 
   cmInstrumentation& GetInstrumentation();
-  bool GetUseVerboseInstrumentation() const;
 
 private:
   int GenerateNotesFile(cmake* cm, std::string const& files);
@@ -452,8 +459,11 @@ private:
   /** add a variable definition from a command line -D value */
   bool AddVariableDefinition(std::string const& arg);
 
+  /** apply CTEST_* variable definitions to the CTest configuration map */
+  void ApplyDefinitionsToCTestConfig();
+
   /** set command line arguments read from a test preset */
-  bool SetArgsFromPreset(std::string const& presetName, bool listPresets);
+  bool SetArgsFromPreset(cmCMakePresetsArgs const& args);
 
   /** returns true iff the console supports progress output */
   static bool ProgressOutputSupportedByConsole();

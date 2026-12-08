@@ -2,9 +2,10 @@
    file LICENSE.rst or https://cmake.org/licensing for details.  */
 #include "cmHexFileConverter.h"
 
-#include <cctype>
 #include <cstdio>
 #include <cstring>
+
+#include "cmsys/String.h"
 
 #include "cmSystemTools.h"
 
@@ -41,6 +42,10 @@ static bool OutputBin(FILE* file, char const* buf, unsigned int startIndex,
     hexNumber[1] = buf[i + 1];
     unsigned int convertedByte = 0;
     if (sscanf(hexNumber, "%x", &convertedByte) != 1) {
+      success = false;
+      break;
+    }
+    if (outBufCount >= sizeof(outBuf)) {
       success = false;
       break;
     }
@@ -163,7 +168,7 @@ cmHexFileConverter::FileType cmHexFileConverter::DetermineFileType(
   }
 
   for (unsigned int i = 1; i < slen; i++) {
-    if (!isxdigit(buf[i])) {
+    if (!cmsysString_isxdigit(buf[i])) {
       return Binary;
     }
   }

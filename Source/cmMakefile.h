@@ -25,6 +25,8 @@
 
 #include "cmAlgorithms.h"
 #include "cmCustomCommand.h"
+#include "cmDiagnosticContext.h"
+#include "cmDiagnostics.h"
 #include "cmFindPackageStack.h"
 #include "cmFunctionBlocker.h"
 #include "cmListFileCache.h"
@@ -51,6 +53,7 @@ class cmCompiledGeneratorExpression;
 class cmCustomCommandLines;
 class cmExecutionStatus;
 class cmExpandedCommandArgument;
+class cmBuildSbomGenerator;
 class cmExportBuildFileGenerator;
 class cmGeneratorExpressionEvaluationFile;
 class cmGlobalGenerator;
@@ -63,6 +66,20 @@ class cmTest;
 class cmTestGenerator;
 class cmVariableWatch;
 class cmake;
+
+namespace cm {
+enum class PolicyScope : bool
+{
+  None,
+  Local,
+};
+
+enum class DiagnosticScope : bool
+{
+  None,
+  Local,
+};
+}
 
 /** A type-safe wrapper for a string representing a directory id.  */
 class cmDirectoryId
@@ -108,8 +125,10 @@ public:
   bool ReadListFileAsString(std::string const& content,
                             std::string const& virtualFileName);
 
-  bool ReadDependentFile(std::string const& filename,
-                         bool noPolicyScope = true);
+  bool ReadDependentFile(
+    std::string const& filename,
+    cm::PolicyScope policyScope = cm::PolicyScope::None,
+    cm::DiagnosticScope DiagnosticScope = cm::DiagnosticScope::None);
 
   /**
    * Add a function blocker to this makefile
@@ -391,6 +410,23 @@ public:
   void RecordPolicies(cmPolicies::PolicyMap& pm) const;
   //@}
 
+  //@{
+  /**
+   * Set, Push, Pop diagnostics for CMake.
+   */
+  bool SetDiagnostic(cmDiagnosticCategory category, cmDiagnosticAction action,
+                     bool recursive = false);
+  bool PromoteDiagnostic(cmDiagnosticCategory category,
+                         cmDiagnosticAction action, bool recursive = false);
+  bool DemoteDiagnostic(cmDiagnosticCategory category,
+                        cmDiagnosticAction action, bool recursive = false);
+  cmDiagnosticAction GetDiagnosticAction(cmDiagnosticCategory category) const;
+  void RecordDiagnostics(cmDiagnostics::DiagnosticMap& dm) const;
+  //@}
+
+  /** Update CMAKE_PARENT_LIST_FILE based on CMP0198 policy status.  */
+  void UpdateParentListFileVariable();
+
   /** Helper class to push and pop policies automatically.  */
   class PolicyPushPop
   {
@@ -405,6 +441,21 @@ public:
     cmMakefile* Makefile;
   };
   friend class PolicyPushPop;
+
+  /** Helper class to push and pop diagnostics automatically.  */
+  class DiagnosticPushPop
+  {
+  public:
+    DiagnosticPushPop(cmMakefile* m);
+    ~DiagnosticPushPop();
+
+    DiagnosticPushPop(DiagnosticPushPop const&) = delete;
+    DiagnosticPushPop& operator=(DiagnosticPushPop const&) = delete;
+
+  private:
+    cmMakefile* Makefile;
+  };
+  friend class DiagnosticPushPop;
 
   /** Helper class to push and pop variables scopes automatically. */
   class VariablePushPop
@@ -609,10 +660,16 @@ public:
   bool CanIWriteThisFile(std::string const& fileName) const;
 
 #if !defined(CMAKE_BOOTSTRAP)
+
+  /**
+   * Resolve source group genex.
+   */
+  void ResolveSourceGroupGenex(cmLocalGenerator* lg);
+
   /**
    * Get the vector source groups.
    */
-  std::vector<cmSourceGroup> const& GetSourceGroups() const
+  SourceGroupVector const& GetSourceGroups() const
   {
     return this->SourceGroups;
   }
@@ -645,12 +702,6 @@ public:
    * The name will be tokenized.
    */
   cmSourceGroup* GetOrCreateSourceGroup(std::string const& name);
-
-  /**
-   * find what source group this source is in
-   */
-  cmSourceGroup* FindSourceGroup(std::string const& source,
-                                 std::vector<cmSourceGroup>& groups) const;
 #endif
 
   /**
@@ -875,7 +926,8 @@ public:
   {
   public:
     FunctionPushPop(cmMakefile* mf, std::string const& fileName,
-                    cmPolicies::PolicyMap const& pm);
+                    cmPolicies::PolicyMap const& pm,
+                    cmDiagnostics::DiagnosticMap dm);
     ~FunctionPushPop();
 
     FunctionPushPop(FunctionPushPop const&) = delete;
@@ -892,7 +944,8 @@ public:
   {
   public:
     MacroPushPop(cmMakefile* mf, std::string const& fileName,
-                 cmPolicies::PolicyMap const& pm);
+                 cmPolicies::PolicyMap const& pm,
+                 cmDiagnostics::DiagnosticMap dm);
     ~MacroPushPop();
 
     MacroPushPop(MacroPushPop const&) = delete;
@@ -906,10 +959,12 @@ public:
   };
 
   void PushFunctionScope(std::string const& fileName,
-                         cmPolicies::PolicyMap const& pm);
+                         cmPolicies::PolicyMap const& pm,
+                         cmDiagnostics::DiagnosticMap dm);
   void PopFunctionScope(bool reportError);
   void PushMacroScope(std::string const& fileName,
-                      cmPolicies::PolicyMap const& pm);
+                      cmPolicies::PolicyMap const& pm,
+                      cmDiagnostics::DiagnosticMap dm);
   void PopMacroScope(bool reportError);
   void PushScope();
   void PopScope();
@@ -981,7 +1036,36 @@ public:
     cmMakefile* Makefile;
   };
 
-  void IssueMessage(MessageType t, std::string const& text) const;
+  void IssueMessage(MessageType t, std::string const& text) const
+  {
+    this->IssueMessage(t, text, this->Backtrace);
+  }
+  void IssueMessage(MessageType t, std::string const& text,
+                    cmListFileBacktrace const& bt) const;
+
+  void IssueDiagnostic(cmDiagnosticCategory category,
+                       std::string const& text) const
+  {
+    this->IssueDiagnostic(category, text,
+                          cmDiagnosticContext{ this->Backtrace });
+  }
+  void IssueDiagnostic(cmDiagnosticCategory category, std::string const& text,
+                       cmListFileBacktrace backtrace) const
+  {
+    this->IssueDiagnostic(category, text,
+                          cmDiagnosticContext{ std::move(backtrace) });
+  }
+  void IssueDiagnostic(cmDiagnosticCategory category, std::string const& text,
+                       cmDiagnosticContext const& context) const;
+  void IssuePolicyWarning(cmPolicies::PolicyID policy, cm::string_view preface,
+                          cm::string_view postface,
+                          cmListFileBacktrace const& bt) const;
+  void IssuePolicyWarning(cmPolicies::PolicyID policy,
+                          cm::string_view preface = {},
+                          cm::string_view postface = {}) const
+  {
+    this->IssuePolicyWarning(policy, preface, postface, this->Backtrace);
+  }
   Message::LogLevel GetCurrentLogLevel() const;
 
   /** Set whether or not to report a CMP0000 violation.  */
@@ -1027,16 +1111,26 @@ public:
   void AddExportBuildFileGenerator(
     std::unique_ptr<cmExportBuildFileGenerator> gen);
 
+#ifndef CMAKE_BOOTSTRAP
+  std::vector<std::unique_ptr<cmBuildSbomGenerator>> const&
+  GetBuildSbomGenerators() const;
+  void AddBuildSbomGenerator(std::unique_ptr<cmBuildSbomGenerator> gen);
+#endif
+
   // Maintain a stack of package roots to allow nested PACKAGE_ROOT_PATH
   // searches
   std::deque<std::vector<std::string>> FindPackageRootPathStack;
 
+  /**
+   * RAII type to manage the find_package call stack.
+   */
   class FindPackageStackRAII
   {
     cmMakefile* Makefile;
 
   public:
-    FindPackageStackRAII(cmMakefile* mf, std::string const& pkg);
+    FindPackageStackRAII(cmMakefile* mf, std::string const& pkg,
+                         std::shared_ptr<cmPackageInformation const> pkgInfo);
     ~FindPackageStackRAII();
 
     FindPackageStackRAII(FindPackageStackRAII const&) = delete;
@@ -1096,6 +1190,20 @@ public:
   cm::optional<std::string> DeferGetCallIds() const;
   cm::optional<std::string> DeferGetCall(std::string const& id) const;
 
+  //! Check CMP0219 policy status for the given callee and arguments.
+  //! Returns the effective policy status: OLD, NEW, or WARN (only on
+  //! first occurrence of calleeName with backslashes present).  The
+  //! caller is responsible for issuing any warning when WARN is returned.
+  cmPolicies::PolicyStatus CheckCMP0219(std::string const& calleeName,
+                                        std::vector<std::string> const& args);
+  cmPolicies::PolicyStatus CheckCMP0219(
+    std::string const& calleeName,
+    std::vector<cmListFileArgument> const& args);
+  void IssueCMP0219Warning(std::string const& calleeName,
+                           std::vector<std::string> const& args) const;
+  void IssueCMP0219Warning(std::string const& calleeName,
+                           std::vector<cmListFileArgument> const& args) const;
+
 protected:
   // add link libraries and directories to the target
   void AddGlobalLinkInformation(cmTarget& target);
@@ -1138,7 +1246,7 @@ protected:
   std::string DefineFlags;
 
 #if !defined(CMAKE_BOOTSTRAP)
-  std::vector<cmSourceGroup> SourceGroups;
+  SourceGroupVector SourceGroups;
   size_t ObjectLibrariesSourceGroupIndex;
 #endif
 
@@ -1195,6 +1303,10 @@ private:
   std::vector<std::unique_ptr<cmExportBuildFileGenerator>>
     ExportBuildFileGenerators;
 
+#ifndef CMAKE_BOOTSTRAP
+  std::vector<std::unique_ptr<cmBuildSbomGenerator>> BuildSbomGenerators;
+#endif
+
   std::vector<std::unique_ptr<cmGeneratorExpressionEvaluationFile>>
     EvaluationFiles;
 
@@ -1209,12 +1321,19 @@ private:
   TargetMap ImportedTargets;
 
   // Internal policy stack management.
-  void PushPolicy(bool weak = false,
-                  cmPolicies::PolicyMap const& pm = cmPolicies::PolicyMap());
+  void PushPolicy(bool weak = false, cmPolicies::PolicyMap const& pm = {});
   void PopPolicy();
-  void PopSnapshot(bool reportError = true);
   friend bool cmCMakePolicyCommand(std::vector<std::string> const& args,
                                    cmExecutionStatus& status);
+
+  // Internal diagnostic stack management.
+  void PushDiagnostic(bool weak = false, cmDiagnostics::DiagnosticMap dm = {});
+  void PopDiagnostic();
+  friend bool cmCMakeDiagnosticCommand(std::vector<std::string> const& args,
+                                       cmExecutionStatus& status);
+
+  void PopSnapshot(bool reportError = true);
+
   class IncludeScope;
   friend class IncludeScope;
 
@@ -1252,6 +1371,7 @@ private:
   bool CheckCMP0000;
   std::set<std::string> WarnedCMP0074;
   std::set<std::string> WarnedCMP0144;
+  std::set<std::string> WarnedCMP0219;
   bool IsSourceFileTryCompile;
   ImportedTargetScope CurrentImportedTargetScope = ImportedTargetScope::Local;
 };

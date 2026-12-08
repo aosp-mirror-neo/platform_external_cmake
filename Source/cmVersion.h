@@ -2,7 +2,8 @@
    file LICENSE.rst or https://cmake.org/licensing for details.  */
 #pragma once
 
-#include <cm3p/kwiml/int.h>
+#include <string>
+#include <vector>
 
 /** \class cmVersion
  * \brief Helper class for providing CMake and CTest version information.
@@ -12,6 +13,37 @@
 class cmVersion
 {
 public:
+  enum class DependencyType
+  {
+    System,
+    Bundled,
+  };
+
+  struct DependencyInfo
+  {
+    /**
+     * The name of the dependency.
+     * e.g. "curl", "libarchive", "zlib", etc.
+     */
+    std::string name;
+    /**
+     * The version of the dependency if available.
+     * e.g. "7.66.0", "3.8.0", "1.2.12", etc.
+     */
+    std::string version;
+
+    /**
+     * The type of the dependency.
+     */
+    DependencyType type;
+    /**
+     * The source of the dependency.
+     * e.g. "curl", "libarchive", etc.
+     * Empty if the dependency is directly passed from CMake.
+     */
+    std::string cameFrom;
+  };
+
   /**
    * Return major and minor version numbers for cmake.
    */
@@ -20,12 +52,6 @@ public:
   static unsigned int GetPatchVersion();
   static unsigned int GetTweakVersion();
   static char const* GetCMakeVersion();
-};
 
-/* Encode with room for up to 1000 minor releases between major releases
-   and to encode dates until the year 10000 in the patch level.  */
-#define CMake_VERSION_ENCODE_BASE KWIML_INT_UINT64_C(100000000)
-#define CMake_VERSION_ENCODE(major, minor, patch)                             \
-  ((((major) * 1000u) * CMake_VERSION_ENCODE_BASE) +                          \
-   (((minor) % 1000u) * CMake_VERSION_ENCODE_BASE) +                          \
-   (((patch) % CMake_VERSION_ENCODE_BASE)))
+  static std::vector<DependencyInfo> const& CollectDependencyInfo();
+};

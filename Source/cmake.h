@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stack>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -17,9 +18,11 @@
 #include <cm/string_view>
 #include <cmext/string_view>
 
+#include "cmBuildArgs.h"
+#include "cmDiagnosticContext.h"
+#include "cmDiagnostics.h"
 #include "cmDocumentationEntry.h" // IWYU pragma: keep
 #include "cmGeneratedFileStream.h"
-#include "cmGlobalGeneratorFactory.h"
 #include "cmInstalledFile.h"
 #include "cmListFileCache.h"
 #include "cmMessageType.h"
@@ -29,8 +32,6 @@
 #include "cmValue.h"
 
 #if !defined(CMAKE_BOOTSTRAP)
-#  include <type_traits>
-
 #  include <cm/optional>
 
 #  include <cm3p/json/value.h>
@@ -48,6 +49,9 @@ class cmDebuggerAdapter;
 #endif
 
 class cmExternalMakefileProjectGeneratorFactory;
+class cmCMakePresetsArgs;
+class cmCMakePresetsConfigureArgs;
+class cmCMakePresetsWorkflowArgs;
 class cmFileAPI;
 class cmInstrumentation;
 class cmFileTimeCache;
@@ -55,6 +59,7 @@ class cmGlobalGenerator;
 class cmMakefile;
 class cmMessenger;
 class cmVariableWatch;
+class cmGlobalGeneratorFactory;
 struct cmBuildOptions;
 struct cmGlobCacheEntry;
 
@@ -85,20 +90,6 @@ struct cmGlobCacheEntry;
 class cmake
 {
 public:
-  enum Role
-  {
-    RoleInternal, // no commands
-    RoleScript,   // script commands
-    RoleProject   // all commands
-  };
-
-  enum DiagLevel
-  {
-    DIAG_IGNORE,
-    DIAG_WARN,
-    DIAG_ERROR
-  };
-
   /** \brief Describes the working modes of cmake */
   enum WorkingMode
   {
@@ -166,12 +157,14 @@ public:
 
   using InstalledFilesMap = std::map<std::string, cmInstalledFile>;
 
-  static int const NO_BUILD_PARALLEL_LEVEL = -1;
-  static int const DEFAULT_BUILD_PARALLEL_LEVEL = 0;
+  static int const NO_BUILD_PARALLEL_LEVEL =
+    cmBuildArgs::NO_BUILD_PARALLEL_LEVEL;
+  static int const DEFAULT_BUILD_PARALLEL_LEVEL =
+    cmBuildArgs::DEFAULT_BUILD_PARALLEL_LEVEL;
 
   /// Default constructor
-  cmake(Role role, cmState::Mode mode,
-        cmState::ProjectKind projectKind = cmState::ProjectKind::Normal);
+  cmake(cmState::Role role,
+        cmState::TryCompile isTryCompile = cmState::TryCompile::No);
   /// Destructor
   ~cmake();
 
@@ -265,7 +258,9 @@ public:
   bool CreateAndSetGlobalGenerator(std::string const& name);
 
 #ifndef CMAKE_BOOTSTRAP
-  //! Print list of configure presets
+  bool SetArgsFromPreset(cmCMakePresetsConfigureArgs const& args,
+                         bool haveBinaryDirArg);
+
   void PrintPresetList(cmCMakePresetsGraph const& graph) const;
 #endif
 
@@ -387,9 +382,9 @@ public:
   bool GetIsInTryCompile() const;
 
 #ifndef CMAKE_BOOTSTRAP
-  void SetWarningFromPreset(std::string const& name,
-                            cm::optional<bool> const& warning,
-                            cm::optional<bool> const& error);
+  void SetDiagnosticsFromPreset(
+    std::map<cmDiagnosticCategory, bool> const& warnings,
+    std::map<cmDiagnosticCategory, bool> const& errors);
   void ProcessPresetVariables();
   void PrintPresetVariables();
   void ProcessPresetEnvironment();
@@ -451,18 +446,9 @@ public:
   //! Do all the checks before running configure
   int DoPreConfigureChecks();
 
-  void SetWorkingMode(WorkingMode mode, CommandFailureAction policy)
-  {
-    this->CurrentWorkingMode = mode;
-    this->CurrentCommandFailureAction = policy;
-  }
+  bool RoleSupportsExitCode() const;
 
-  WorkingMode GetWorkingMode() const { return this->CurrentWorkingMode; }
-
-  CommandFailureAction GetCommandFailureAction() const
-  {
-    return this->CurrentCommandFailureAction;
-  }
+  CommandFailureAction GetCommandFailureAction() const;
 
   //! Debug the try compile stuff by not deleting the files
   bool GetDebugTryCompile() const { return this->DebugTryCompile; }
@@ -527,9 +513,22 @@ public:
   void SetDebugFindOutputVars(std::string const& args);
 
   //! Do we want trace output during the cmake run.
-  bool GetTrace() const { return this->Trace; }
+  bool GetTrace() const
+  {
+    return this->Trace || !this->cmakeLangTraceCmdStack.empty();
+  }
   void SetTrace(bool b) { this->Trace = b; }
-  bool GetTraceExpand() const { return this->TraceExpand; }
+  void PushTraceCmd(bool expandFlag)
+  {
+    this->cmakeLangTraceCmdStack.emplace(expandFlag);
+  }
+  bool PopTraceCmd();
+  bool GetTraceExpand() const
+  {
+    return this->TraceExpand ||
+      (!this->cmakeLangTraceCmdStack.empty() &&
+       this->cmakeLangTraceCmdStack.top());
+  }
   void SetTraceExpand(bool b) { this->TraceExpand = b; }
   TraceFormat GetTraceFormat() const { return this->TraceFormatVar; }
   void SetTraceFormat(TraceFormat f) { this->TraceFormatVar = f; }
@@ -558,10 +557,6 @@ public:
   //! Use trace from another ::cmake instance.
   void SetTraceRedirect(cmake* other);
 
-  bool GetWarnUninitialized() const { return this->WarnUninitialized; }
-  void SetWarnUninitialized(bool b) { this->WarnUninitialized = b; }
-  bool GetWarnUnusedCli() const { return this->WarnUnusedCli; }
-  void SetWarnUnusedCli(bool b) { this->WarnUnusedCli = b; }
   bool GetCheckSystemVars() const { return this->CheckSystemVars; }
   void SetCheckSystemVars(bool b) { this->CheckSystemVars = b; }
   bool GetIgnoreCompileWarningAsError() const
@@ -607,60 +602,30 @@ public:
   }
 #endif
 
-  /**
-   * Get the state of the suppression of developer (author) warnings.
-   * Returns false, by default, if developer warnings should be shown, true
-   * otherwise.
-   */
-  bool GetSuppressDevWarnings() const;
-  /**
-   * Set the state of the suppression of developer (author) warnings.
-   */
-  void SetSuppressDevWarnings(bool v);
-
-  /**
-   * Get the state of the suppression of deprecated warnings.
-   * Returns false, by default, if deprecated warnings should be shown, true
-   * otherwise.
-   */
-  bool GetSuppressDeprecatedWarnings() const;
-  /**
-   * Set the state of the suppression of deprecated warnings.
-   */
-  void SetSuppressDeprecatedWarnings(bool v);
-
-  /**
-   * Get the state of treating developer (author) warnings as errors.
-   * Returns false, by default, if warnings should not be treated as errors,
-   * true otherwise.
-   */
-  bool GetDevWarningsAsErrors() const;
-  /**
-   * Set the state of treating developer (author) warnings as errors.
-   */
-  void SetDevWarningsAsErrors(bool v);
-
-  /**
-   * Get the state of treating deprecated warnings as errors.
-   * Returns false, by default, if warnings should not be treated as errors,
-   * true otherwise.
-   */
-  bool GetDeprecatedWarningsAsErrors() const;
-  /**
-   * Set the state of treating developer (author) warnings as errors.
-   */
-  void SetDeprecatedWarningsAsErrors(bool v);
-
   /** Display a message to the user.  */
   void IssueMessage(
     MessageType t, std::string const& text,
     cmListFileBacktrace const& backtrace = cmListFileBacktrace()) const;
+  void IssueDiagnostic(cmDiagnosticCategory category, std::string const& text,
+                       cmStateSnapshot const& state,
+                       cmDiagnosticContext const& context = {}) const;
+  void IssueDiagnostic(cmDiagnosticCategory category, std::string const& text,
+                       cmDiagnosticContext const& context = {}) const
+  {
+    this->IssueDiagnostic(category, text, this->CurrentSnapshot, context);
+  }
+  void IssueDiagnostic(cmDiagnosticCategory category, std::string const& text,
+                       cmListFileBacktrace backtrace) const
+  {
+    this->IssueDiagnostic(category, text, this->CurrentSnapshot,
+                          cmDiagnosticContext{ std::move(backtrace) });
+  }
 
   //! run the --build option
-  int Build(int jobs, std::string dir, std::vector<std::string> targets,
-            std::string config, std::vector<std::string> nativeOptions,
-            cmBuildOptions& buildOptions, bool verbose,
-            std::string const& presetName, bool listPresets,
+  int Build(cmBuildArgs buildArgs, std::vector<std::string> targets,
+            std::vector<std::string> nativeOptions,
+            cmBuildOptions& buildOptions,
+            cmCMakePresetsArgs const& presetsArgs,
             std::vector<std::string> const& args);
 
   enum class DryRun
@@ -673,18 +638,7 @@ public:
   bool Open(std::string const& dir, DryRun dryRun);
 
   //! run the --workflow option
-  enum class WorkflowListPresets
-  {
-    No,
-    Yes,
-  };
-  enum class WorkflowFresh
-  {
-    No,
-    Yes,
-  };
-  int Workflow(std::string const& presetName, WorkflowListPresets listPresets,
-               WorkflowFresh fresh);
+  int Workflow(cmCMakePresetsWorkflowArgs const& args);
 
   void UnwatchUnusedCli(std::string const& var);
   void WatchUnusedCli(std::string const& var);
@@ -696,6 +650,11 @@ public:
     return this->Instrumentation.get();
   }
 #endif
+  void InitializeFileAPI();
+  void InitializeInstrumentation();
+
+  bool GetInInitialCache() const { return this->InInitialCache; }
+  void SetInInitialCache(bool v) { this->InInitialCache = v; }
 
   cmState* GetState() const { return this->State.get(); }
   void SetCurrentSnapshot(cmStateSnapshot const& snapshot)
@@ -764,10 +723,11 @@ protected:
   void AddDefaultGenerators();
   void AddDefaultExtraGenerators();
 
-  std::map<std::string, DiagLevel> DiagLevels;
   std::string GeneratorInstance;
   std::string GeneratorPlatform;
   std::string GeneratorToolset;
+  cm::optional<std::string> IntermediateDirStrategy;
+  cm::optional<std::string> AutogenIntermediateDirStrategy;
   bool GeneratorInstanceSet = false;
   bool GeneratorPlatformSet = false;
   bool GeneratorToolsetSet = false;
@@ -799,11 +759,12 @@ private:
   std::vector<std::string> cmdArgs;
   std::string CMakeWorkingDirectory;
   ProgressCallbackType ProgressCallback;
-  WorkingMode CurrentWorkingMode = NORMAL_MODE;
-  CommandFailureAction CurrentCommandFailureAction =
-    CommandFailureAction::FATAL_ERROR;
   bool DebugOutput = false;
   bool DebugFindOutput = false;
+  // Elements of `cmakeLangTraceCmdStack` are "trace requests" pushed
+  // by `cmake_language(TRACE ON [EXPAND])` and a boolean value is
+  // a state of a given `EXPAND` option.
+  std::stack<bool> cmakeLangTraceCmdStack;
   bool Trace = false;
   bool TraceExpand = false;
   TraceFormat TraceFormatVar = TraceFormat::Human;
@@ -812,8 +773,6 @@ private:
 #ifndef CMAKE_BOOTSTRAP
   std::unique_ptr<cmConfigureLog> ConfigureLog;
 #endif
-  bool WarnUninitialized = false;
-  bool WarnUnusedCli = true;
   bool CheckSystemVars = false;
   bool IgnoreCompileWarningAsError = false;
   bool IgnoreLinkWarningAsError = false;
@@ -836,6 +795,7 @@ private:
   bool DebugTryCompile = false;
   bool FreshCache = false;
   bool RegenerateDuringBuild = false;
+  bool InInitialCache = false;
   std::string CMakeListName;
   std::unique_ptr<cmFileTimeCache> FileTimeCache;
   std::string GraphVizFile;
@@ -856,6 +816,23 @@ private:
   std::unique_ptr<cmState> State;
   cmStateSnapshot CurrentSnapshot;
   std::unique_ptr<cmMessenger> Messenger;
+
+  using DiagnosticAlterationMethod =
+    void (cmStateSnapshot::*)(cmDiagnosticCategory, cmDiagnosticAction, bool);
+
+  struct DiagnosticAlteration
+  {
+    DiagnosticAlterationMethod const Alteration;
+    cmDiagnosticCategory const Category;
+    cmDiagnosticAction const DesiredAction;
+    bool const Recurse;
+  };
+
+  std::vector<DiagnosticAlteration> DiagnosticAlterations;
+
+  void AlterDiagnostic(DiagnosticAlterationMethod alteration,
+                       cmDiagnosticCategory category,
+                       cmDiagnosticAction desiredAction, bool recurse);
 
 #ifndef CMAKE_BOOTSTRAP
   bool SarifFileOutput = false;
@@ -890,8 +867,6 @@ private:
     cm::static_string_view type,
     std::map<std::string, cmCMakePresetsGraph::PresetPair<T>> const& presets,
     cmCMakePresetsGraph::WorkflowPreset::WorkflowStep const& step);
-
-  std::function<int()> BuildWorkflowStep(std::vector<std::string> const& args);
 #endif
 
 #if !defined(CMAKE_BOOTSTRAP)
@@ -912,7 +887,7 @@ public:
   void SetScriptModeExitCode(int code) { ScriptModeExitCode = code; }
   int GetScriptModeExitCode() const { return ScriptModeExitCode.value_or(-1); }
 
-  static cmDocumentationEntry CMAKE_STANDARD_OPTIONS_TABLE[19];
+  static cmDocumentationEntry CMAKE_STANDARD_OPTIONS_TABLE[15];
 };
 
 #define FOR_EACH_C90_FEATURE(F) F(c_function_prototypes)

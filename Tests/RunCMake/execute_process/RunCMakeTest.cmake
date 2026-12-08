@@ -1,5 +1,7 @@
 include(RunCMake)
 
+run_cmake_with_options(ConfigureErrorANY -DCMAKE_EXECUTE_PROCESS_COMMAND_ERROR_IS_FATAL=ANY)
+
 set(RunCMake_TEST_OUTPUT_MERGE 1)
 run_cmake_command(MergeOutput ${CMAKE_COMMAND} -P ${RunCMake_SOURCE_DIR}/MergeOutput.cmake)
 unset(RunCMake_TEST_OUTPUT_MERGE)
@@ -16,6 +18,10 @@ if(TEST_ENCODING_EXE)
   run_cmake_script(EncodingUTF-8 -DTEST_ENCODING_EXE=${TEST_ENCODING_EXE})
   run_cmake_script(EncodingUTF8 -DTEST_ENCODING_EXE=${TEST_ENCODING_EXE})
 endif()
+
+run_cmake(Environment)
+run_cmake(EnvironmentModification)
+run_cmake(EnvironmentModificationError)
 
 if(EXIT_CODE_EXE)
   run_cmake_command(ExitValues ${CMAKE_COMMAND} -DEXIT_CODE_EXE=${EXIT_CODE_EXE} -P ${RunCMake_SOURCE_DIR}/ExitValues.cmake)

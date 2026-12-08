@@ -5,7 +5,11 @@
 FindLibXml2
 -----------
 
-Finds the XML processing library (libxml2).
+Finds the XML processing library (libxml2):
+
+.. code-block:: cmake
+
+  find_package(LibXml2 [<version>] [...])
 
 Imported Targets
 ^^^^^^^^^^^^^^^^
@@ -30,15 +34,32 @@ Result Variables
 This module defines the following variables:
 
 ``LibXml2_FOUND``
-  Boolean indicating whether the libxml2 library is found.
+  .. versionadded:: 3.3
+
+  Boolean indicating whether the (requested version of) libxml2 library was
+  found.
+
+``LibXml2_VERSION``
+  .. versionadded:: 4.2
+
+  The version of the libxml2 found.
+
 ``LIBXML2_INCLUDE_DIRS``
   Include directories needed to use the libxml2 library.
+
 ``LIBXML2_LIBRARIES``
   Libraries needed to link against to use the libxml2 library.
+
 ``LIBXML2_DEFINITIONS``
   The compiler switches required for using libxml2.
-``LIBXML2_VERSION_STRING``
-  The version of the libxml2 found.
+
+Other Variables
+^^^^^^^^^^^^^^^
+
+``LibXml2_USE_STATIC_LIBS``
+  .. versionadded:: 4.3
+
+  Set to ``TRUE`` to use static libraries.  Default is ``FALSE``.
 
 Cache Variables
 ^^^^^^^^^^^^^^^
@@ -47,10 +68,30 @@ The following cache variables may also be set:
 
 ``LIBXML2_INCLUDE_DIR``
   The include directory containing libxml2 headers.
+
 ``LIBXML2_LIBRARY``
   The path to the libxml2 library.
+
 ``LIBXML2_XMLLINT_EXECUTABLE``
   The path to the XML checking tool ``xmllint`` coming with libxml2.
+
+Deprecated Variables
+^^^^^^^^^^^^^^^^^^^^
+
+The following variables are provided for backward compatibility:
+
+``LIBXML2_FOUND``
+  .. deprecated:: 4.2
+    Use ``LibXml2_FOUND``, which has the same value.
+
+  Boolean indicating whether the (requested version of) libxml2 library was
+  found.
+
+``LIBXML2_VERSION_STRING``
+  .. deprecated:: 4.2
+    Superseded by the ``LibXml2_VERSION``.
+
+  The version of the libxml2 found.
 
 Examples
 ^^^^^^^^
@@ -69,7 +110,7 @@ cmake_policy(SET CMP0159 NEW) # file(STRINGS) with REGEX updates CMAKE_MATCH_<n>
 # use pkg-config to get the directories and then use these values
 # in the find_path() and find_library() calls
 find_package(PkgConfig QUIET)
-if(PKG_CONFIG_FOUND)
+if(PkgConfig_FOUND)
   pkg_check_modules(PC_LIBXML QUIET libxml-2.0)
 endif()
 
@@ -87,11 +128,26 @@ if(DEFINED LIBXML2_LIBRARIES AND NOT DEFINED LIBXML2_LIBRARY)
   set(LIBXML2_LIBRARY ${LIBXML2_LIBRARIES})
 endif()
 
+# Support preference of static libs by adjusting CMAKE_FIND_LIBRARY_SUFFIXES
+if(LibXml2_USE_STATIC_LIBS)
+  set(_libxml2_ORIG_CMAKE_FIND_LIBRARY_SUFFIXES ${CMAKE_FIND_LIBRARY_SUFFIXES})
+  if(WIN32)
+    list(INSERT CMAKE_FIND_LIBRARY_SUFFIXES 0 .lib .a)
+  else()
+    set(CMAKE_FIND_LIBRARY_SUFFIXES .a)
+  endif()
+endif()
+
 find_library(LIBXML2_LIBRARY NAMES xml2 libxml2 libxml2_a
    HINTS
    ${PC_LIBXML_LIBDIR}
    ${PC_LIBXML_LIBRARY_DIRS}
    )
+
+# Restore the original find library ordering
+if(LibXml2_USE_STATIC_LIBS)
+  set(CMAKE_FIND_LIBRARY_SUFFIXES ${_libxml2_ORIG_CMAKE_FIND_LIBRARY_SUFFIXES})
+endif()
 
 find_program(LIBXML2_XMLLINT_EXECUTABLE xmllint)
 # for backwards compat. with KDE 4.0.x:
@@ -102,7 +158,8 @@ if(LIBXML2_INCLUDE_DIR AND EXISTS "${LIBXML2_INCLUDE_DIR}/libxml/xmlversion.h")
          REGEX "^#define[\t ]+LIBXML_DOTTED_VERSION[\t ]+\".*\"")
 
     string(REGEX REPLACE "^#define[\t ]+LIBXML_DOTTED_VERSION[\t ]+\"([^\"]*)\".*" "\\1"
-           LIBXML2_VERSION_STRING "${libxml2_version_str}")
+           LibXml2_VERSION "${libxml2_version_str}")
+    set(LIBXML2_VERSION_STRING "${LibXml2_VERSION}")
     unset(libxml2_version_str)
 endif()
 
@@ -123,7 +180,7 @@ endforeach()
 include(FindPackageHandleStandardArgs)
 find_package_handle_standard_args(LibXml2
                                   REQUIRED_VARS LIBXML2_LIBRARY LIBXML2_INCLUDE_DIR
-                                  VERSION_VAR LIBXML2_VERSION_STRING)
+                                  VERSION_VAR LibXml2_VERSION)
 
 mark_as_advanced(LIBXML2_INCLUDE_DIR LIBXML2_LIBRARY LIBXML2_XMLLINT_EXECUTABLE)
 

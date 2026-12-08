@@ -5,7 +5,6 @@
 #include "cmConfigure.h" // IWYU pragma: keep
 
 #include <string>
-#include <vector>
 
 #include "cmCTestHandlerCommand.h"
 
@@ -20,6 +19,8 @@ protected:
   struct ConfigureArguments : HandlerArguments
   {
     std::string Options;
+    std::string Preset;
+    std::string PresetsFile;
   };
 
 private:

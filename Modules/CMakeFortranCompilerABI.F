@@ -10,7 +10,10 @@
         PRINT *, 'INFO:sizeof_dptr[8]'
 #elif defined(_M_AMD64)
         PRINT *, 'INFO:sizeof_dptr[8]'
-#elif defined(__x86_64__)
+#elif defined(__x86_64) || defined(__x86_64__) || defined(__amd64) ||         \
+  defined(__amd64__)
+        PRINT *, 'INFO:sizeof_dptr[8]'
+#elif defined(__ppc64__) || defined(__powerpc64__) || defined(__PPC64__)
         PRINT *, 'INFO:sizeof_dptr[8]'
 #elif defined(__sparcv9) || defined(__sparcv9__) || defined(__sparc64__)
         PRINT *, 'INFO:sizeof_dptr[8]'
@@ -19,7 +22,9 @@
         PRINT *, 'INFO:sizeof_dptr[4]'
 #elif defined(_M_IX86)
         PRINT *, 'INFO:sizeof_dptr[4]'
-#elif defined(__i386__)
+#elif defined(__i386) || defined(__i386__)
+        PRINT *, 'INFO:sizeof_dptr[4]'
+#elif defined(__ppc__) || defined(__powerpc__) || defined(__PPC__)
         PRINT *, 'INFO:sizeof_dptr[4]'
 #elif defined(__sparc) || defined(__sparc__)
         PRINT *, 'INFO:sizeof_dptr[4]'
@@ -121,6 +126,8 @@
         PRINT *, 'INFO:arch[sparcv9]'
 #elif defined(__sparc) || defined(__sparc__)
         PRINT *, 'INFO:arch[sparc]'
+#elif defined(__sw_64) || defined(__sw_64__)
+        PRINT *, 'INFO:arch[sw_64]'
 #elif defined(__hppa) || defined(__hppa__)
 #  if defined(__LP64__)
         PRINT *, 'INFO:arch[parisc64]'
@@ -141,6 +148,10 @@
 #  else
         PRINT *, 'INFO:arch[ppc]'
 #  endif
+#elif defined(__wasm64) || defined(__wasm64__)
+        PRINT *, 'INFO:arch[wasm64]'
+#elif defined(__wasm32) || defined(__wasm32__)
+        PRINT *, 'INFO:arch[wasm32]'
 #endif
 
         PRINT *, 'ABI Detection'

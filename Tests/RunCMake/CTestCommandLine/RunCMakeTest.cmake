@@ -104,6 +104,19 @@ endfunction()
 run_repeat_until_fail_tests(--repeat-until-fail 3)
 run_repeat_until_fail_tests(--repeat until-fail:3)
 
+block()
+  set(RunCMake_TEST_BINARY_DIR ${RunCMake_BINARY_DIR}/rerun)
+  set(RunCMake_TEST_NO_CLEAN 1)
+  file(REMOVE_RECURSE "${RunCMake_TEST_BINARY_DIR}")
+  file(MAKE_DIRECTORY "${RunCMake_TEST_BINARY_DIR}")
+  file(WRITE "${RunCMake_TEST_BINARY_DIR}/CTestTestfile.cmake" "
+add_test(works \"${CMAKE_COMMAND}\" -E true)
+add_test(fails \"${CMAKE_COMMAND}\" -E false)
+")
+  run_cmake_command(rerun-init ${CMAKE_CTEST_COMMAND})
+  run_cmake_command(rerun-failed ${CMAKE_CTEST_COMMAND} --rerun-failed)
+endblock()
+
 function(run_BadCTestTestfile)
   set(RunCMake_TEST_BINARY_DIR ${RunCMake_BINARY_DIR}/BadCTestTestfile)
   set(RunCMake_TEST_NO_CLEAN 1)
@@ -315,7 +328,7 @@ run_Parallel(env-0)
 set(ENV{CTEST_PARALLEL_LEVEL} 3)
 run_Parallel(env-3)
 unset(ENV{CTEST_PARALLEL_LEVEL})
-unset(ENV{__CTEST_FAKE_PROCESSOR_COUNT_FOR_TESTING)
+unset(ENV{__CTEST_FAKE_PROCESSOR_COUNT_FOR_TESTING})
 
 function(run_TestLoad name load)
   set(RunCMake_TEST_BINARY_DIR ${RunCMake_BINARY_DIR}/TestLoad)
@@ -411,6 +424,8 @@ add_test(test2 \"${CMAKE_COMMAND}\" -E echo \"not running\")
 endfunction()
 run_stop_on_failure()
 
+run_cmake_command(usage ${CMAKE_CTEST_COMMAND})
+
 function(run_TestAffinity)
   set(RunCMake_TEST_BINARY_DIR ${RunCMake_BINARY_DIR}/TestAffinity)
   set(RunCMake_TEST_NO_CLEAN 1)
@@ -476,6 +491,22 @@ function(show_only_json_check_python v)
   endif()
   return(PROPAGATE RunCMake_TEST_FAILED)
 endfunction()
+
+block()
+  set(RunCMake_TEST_BINARY_DIR ${RunCMake_BINARY_DIR}/CustomPrePost)
+  set(RunCMake_TEST_NO_CLEAN 1)
+  file(REMOVE_RECURSE "${RunCMake_TEST_BINARY_DIR}")
+  file(MAKE_DIRECTORY "${RunCMake_TEST_BINARY_DIR}")
+  file(WRITE "${RunCMake_TEST_BINARY_DIR}/CTestCustom.cmake" "
+set(CTEST_CUSTOM_PRE_TEST \"\\\"${CMAKE_COMMAND}\\\" -E echo \\\"Custom Pre-Test\\\"\")
+set(CTEST_CUSTOM_POST_TEST \"\\\"${CMAKE_COMMAND}\\\" -E echo \\\"Custom Post-Test\\\"\")
+")
+  file(WRITE "${RunCMake_TEST_BINARY_DIR}/CTestTestfile.cmake" "
+  add_test(Echo \"${CMAKE_COMMAND}\" -E echo)
+")
+  run_cmake_command(CustomPrePost ${CMAKE_CTEST_COMMAND})
+  run_cmake_command(CustomPrePost-show-only ${CMAKE_CTEST_COMMAND} --show-only=human)
+endblock()
 
 function(run_ShowOnly)
   set(RunCMake_TEST_BINARY_DIR ${RunCMake_BINARY_DIR}/ShowOnly)
@@ -576,7 +607,7 @@ run_cmake_command(EmptyDirTest-ctest
 
 run_cmake_command(EmptyDirCoverage-ctest
   # Isolate this test from any surrounding coverage tool.
-  ${CMAKE_COMMAND} -E env --unset=COVFILE
+  ${CMAKE_COMMAND} -E env COVNOSAVE=1 --unset=COVAPPDATADIR --unset=COVFILE
     ${CMAKE_CTEST_COMMAND} -C Debug -M Experimental -T Coverage
   )
 
@@ -625,6 +656,297 @@ endfunction()
 run_testDir(testDir 0)
 run_testDir(testDir-preset 1)
 
+# Test --source-dir and --build-dir
+run_cmake_command(source-dir-invalid-arg ${CMAKE_CTEST_COMMAND} --source-dir)
+run_cmake_command(build-dir-invalid-arg ${CMAKE_CTEST_COMMAND} --build-dir)
+
+# Build the -D arguments needed to pass the generator to ctest -T Configure.
+macro(ctest_source_dir_generator_args var)
+  set(${var} -D "CTEST_CMAKE_GENERATOR=${RunCMake_GENERATOR}")
+  if(RunCMake_GENERATOR_PLATFORM)
+    list(APPEND ${var}
+      -D "CTEST_CMAKE_GENERATOR_PLATFORM=${RunCMake_GENERATOR_PLATFORM}")
+  endif()
+endmacro()
+
+# Verify that ctest -T Configure works with an empty binary directory
+# when --source-dir is provided.
+function(run_configure_empty_bindir)
+  set(src "${RunCMake_BINARY_DIR}/configure-empty-bindir-src")
+  set(bin "${RunCMake_BINARY_DIR}/configure-empty-bindir-bin")
+  file(REMOVE_RECURSE "${src}" "${bin}")
+  file(MAKE_DIRECTORY "${src}")
+  file(WRITE "${src}/CMakeLists.txt"
+    "cmake_minimum_required(VERSION 3.10)\nproject(Minimal LANGUAGES NONE)\n")
+  # Note that run_cmake_command always pre-creates RunCMake_TEST_BINARY_DIR
+  # before invoking the command, so this test exercises configure from an already-
+  # created but otherwise empty binary directory.  The MakeDirectory call in CTest
+  # itself is what would handle the truly-absent case in production use.
+  set(RunCMake_TEST_BINARY_DIR "${bin}")
+  set(RunCMake_TEST_NO_CLEAN 1)
+  ctest_source_dir_generator_args(generator_args)
+  run_cmake_command(configure-empty-bindir
+    ${CMAKE_CTEST_COMMAND}
+    --source-dir "${src}"
+    --build-dir  "${bin}"
+    ${generator_args}
+    -T Configure)
+endfunction()
+run_configure_empty_bindir()
+
+# Verify that ctest_configure() does not trigger a spurious unused-cli
+# warning about BUILDNAME/SITE when CTEST_SITE/CTEST_BUILD_NAME are set
+# but the project does not include(CTest).  See issue #27953.
+function(run_configure_site_buildname_no_unused_cli)
+  set(src "${RunCMake_BINARY_DIR}/configure-site-buildname-no-unused-cli-src")
+  set(bin "${RunCMake_BINARY_DIR}/configure-site-buildname-no-unused-cli-bin")
+  file(REMOVE_RECURSE "${src}" "${bin}")
+  file(MAKE_DIRECTORY "${src}")
+  file(WRITE "${src}/CMakeLists.txt"
+    "cmake_minimum_required(VERSION 3.10)\nproject(Minimal LANGUAGES NONE)\n")
+  set(RunCMake_TEST_BINARY_DIR "${bin}")
+  set(RunCMake_TEST_NO_CLEAN 1)
+  ctest_source_dir_generator_args(generator_args)
+  set(RunCMake_TEST_NOT_EXPECT_stdout "CMake Warning \\(unused-cli\\)")
+  run_cmake_command(configure-site-buildname-no-unused-cli
+    ${CMAKE_CTEST_COMMAND}
+    --source-dir "${src}"
+    --build-dir  "${bin}"
+    ${generator_args}
+    -D "CTEST_SITE=Test Site"
+    -D "CTEST_BUILD_NAME=Test Build"
+    -T Configure
+    -V)
+  unset(RunCMake_TEST_NOT_EXPECT_stdout)
+endfunction()
+run_configure_site_buildname_no_unused_cli()
+
+# Verify expected error condition when --source-dir does not contain
+# a CMakeLists.txt file.
+function(run_configure_no_cmakelists)
+  set(src "${RunCMake_BINARY_DIR}/configure-no-cmakelists-src")
+  set(bin "${RunCMake_BINARY_DIR}/configure-no-cmakelists-bin")
+  file(REMOVE_RECURSE "${src}" "${bin}")
+  # Source dir exists but contains no CMakeLists.txt
+  file(MAKE_DIRECTORY "${src}")
+  set(RunCMake_TEST_BINARY_DIR "${bin}")
+  set(RunCMake_TEST_NO_CLEAN 1)
+  ctest_source_dir_generator_args(generator_args)
+  run_cmake_command(configure-no-cmakelists
+    ${CMAKE_CTEST_COMMAND}
+    --source-dir "${src}"
+    --build-dir  "${bin}"
+    ${generator_args}
+    -T Configure)
+endfunction()
+run_configure_no_cmakelists()
+
+# Helper for tests that invoke ctest -M/-T Configure with -D CTEST_PRESET.
+# Options:
+#   SOURCE_DIR  -- pass --source-dir to ctest
+#   BUILD_DIR   -- create a separate <CASE_NAME>-build dir with
+#                  DartConfiguration.tcl and pass --build-dir to ctest
+#   DART_VARS   -- seed DartConfiguration.tcl with BuildName/Site originals
+#                  and pass -D CTEST_BUILD_NAME/CTEST_SITE overrides to ctest
+function(run_ctest_configure_cli_preset CASE_NAME)
+  cmake_parse_arguments(PARSE_ARGV 1 ARG "SOURCE_DIR;BUILD_DIR;BAD_PRESETS;DART_VARS" "PRESET_NAME" "")
+  set(src "${RunCMake_BINARY_DIR}/${CASE_NAME}")
+  set(bin "${src}")
+  if(ARG_BUILD_DIR)
+    set(bin "${RunCMake_BINARY_DIR}/${CASE_NAME}-build")
+  endif()
+  set(preset_name "my-preset")
+  if(ARG_PRESET_NAME)
+    set(preset_name "${ARG_PRESET_NAME}")
+  endif()
+  configure_file("${RunCMake_SOURCE_DIR}/CMakeLists.txt.in"
+                 "${src}/CMakeLists.txt" @ONLY)
+  if(ARG_BAD_PRESETS)
+    configure_file("${RunCMake_SOURCE_DIR}/BadCMakePresets.json.in"
+                   "${src}/CMakePresets.json" @ONLY)
+  else()
+    configure_file("${RunCMake_SOURCE_DIR}/CMakePresets.json.in"
+                   "${src}/CMakePresets.json" @ONLY)
+  endif()
+  file(REMOVE_RECURSE "${src}/build")
+  if(ARG_BUILD_DIR)
+    file(REMOVE_RECURSE "${bin}")
+    file(MAKE_DIRECTORY "${bin}")
+    set(dart_extra "")
+    if(ARG_DART_VARS)
+      set(dart_extra "BuildName: original-build-name\nSite: original-site\n")
+    endif()
+    file(WRITE "${bin}/DartConfiguration.tcl"
+      "BuildDirectory: ${bin}\n"
+      "SourceDirectory: ${src}\n"
+      "${dart_extra}"
+      "ConfigureCommand: \"${CMAKE_COMMAND}\" -S\"${src}\" -B\"${bin}\"\n")
+  endif()
+  set(extra_args "")
+  if(ARG_SOURCE_DIR)
+    list(APPEND extra_args --source-dir "${src}")
+  endif()
+  if(ARG_BUILD_DIR)
+    list(APPEND extra_args --build-dir "${bin}")
+  endif()
+  if(ARG_DART_VARS)
+    list(APPEND extra_args
+      -D "CTEST_BUILD_NAME=cli-build-name"
+      -D "CTEST_SITE=cli-site")
+  endif()
+  set(RunCMake_TEST_SOURCE_DIR "${src}")
+  set(RunCMake_TEST_BINARY_DIR "${bin}")
+  set(RunCMake_TEST_NO_CLEAN 1)
+  run_cmake_command(${CASE_NAME}
+    ${CMAKE_CTEST_COMMAND}
+    ${extra_args}
+    -M Experimental
+    -D "CTEST_PRESET=${preset_name}"
+    -T Configure
+    -V)
+endfunction()
+
+# CTEST_PRESET via -D reaches ctest_configure() when run with -M/-T.
+run_ctest_configure_cli_preset(ConfigurePresetCLIVar BUILD_DIR)
+
+# --source-dir + -D CTEST_PRESET picks up the preset's binaryDir when no
+# DartConfiguration.tcl / explicit --build-dir is provided.
+run_ctest_configure_cli_preset(ConfigurePresetCLIVarSourceDir SOURCE_DIR)
+
+# An explicit --build-dir takes precedence over the preset's binaryDir.
+run_ctest_configure_cli_preset(ConfigurePresetCLIVarBuildDirOverride SOURCE_DIR BUILD_DIR)
+
+# A malformed presets file is an error.
+run_ctest_configure_cli_preset(ConfigurePresetCLIVarBadPresets SOURCE_DIR BAD_PRESETS)
+
+# Referencing a preset that does not exist is an error.
+run_ctest_configure_cli_preset(ConfigurePresetCLIVarUnknownPreset SOURCE_DIR
+  PRESET_NAME nonexistent-preset)
+
+# -D CTEST_BUILD_NAME and -D CTEST_SITE are recorded in DartConfiguration.tcl,
+# overriding pre-existing values (pre-existing binary dir).
+run_ctest_configure_cli_preset(ConfigureCLIVarDartPersist BUILD_DIR DART_VARS)
+
+# -D CTEST_BUILD_NAME and -D CTEST_SITE are recorded in DartConfiguration.tcl
+# when cmake creates it fresh (empty binary dir via --source-dir).
+run_ctest_configure_cli_preset(ConfigureCLIVarDartPersistSourceDir SOURCE_DIR DART_VARS)
+
+# The following end-to-end test demonstrates that:
+# 1) ctest -T Configure writes user-specified Site and BuildName in
+#    preset.binaryDir/DartConfiguration.tcl.
+# 2) ctest -T Update correctly loads this data.
+block()
+  set(src "${RunCMake_BINARY_DIR}/ReuseBuildNameFromPresetBinaryDir")
+  set(bin "${src}/build")
+  configure_file("${RunCMake_SOURCE_DIR}/CMakeLists.txt.in"
+                 "${src}/CMakeLists.txt" @ONLY)
+  configure_file("${RunCMake_SOURCE_DIR}/CMakePresets.json.in"
+                 "${src}/CMakePresets.json" @ONLY)
+  file(REMOVE_RECURSE "${bin}")
+  ctest_source_dir_generator_args(generator_args)
+  set(RunCMake_TEST_SOURCE_DIR "${src}")
+  set(RunCMake_TEST_BINARY_DIR "${bin}")
+  set(RunCMake_TEST_NO_CLEAN 1)
+  # Step 1: ctest -T Configure sets Site/BuildName in DartConfiguration.tcl.
+  run_cmake_command(ReuseBuildNameFromPresetBinaryDir-configure
+    ${CMAKE_CTEST_COMMAND}
+    --source-dir "${src}"
+    ${generator_args}
+    -M Experimental
+    -T Configure
+    -D "CTEST_PRESET=my-preset"
+    -D "CTEST_SITE=my-site"
+    -D "CTEST_BUILD_NAME=my-build-name")
+  # Step 2: ctest -T Update reuses Site/BuildName from above.
+  run_cmake_command(ReuseBuildNameFromPresetBinaryDir-update
+    ${CMAKE_CTEST_COMMAND}
+    --source-dir "${src}"
+    -M Experimental
+    -T Update
+    -D "CTEST_PRESET=my-preset"
+    -D "CTEST_UPDATE_COMMAND=${CMAKE_COMMAND}"
+    -D "CTEST_UPDATE_VERSION_ONLY=1"
+    -V)
+endblock()
+
+# Environment variables from a test preset selected by -D CTEST_PRESET are
+# applied when dashboard mode runs the Test step.
+block()
+  set(src "${RunCMake_BINARY_DIR}/TestPresetCLIVarEnvironment")
+  set(bin "${RunCMake_BINARY_DIR}/TestPresetCLIVarEnvironment-build")
+  file(REMOVE_RECURSE "${src}" "${bin}")
+  file(MAKE_DIRECTORY "${src}" "${bin}")
+  configure_file("${RunCMake_SOURCE_DIR}/TestPresetCLIVarEnvironment-CMakePresets.json.in"
+                 "${src}/CMakePresets.json" @ONLY)
+  file(WRITE "${bin}/DartConfiguration.tcl"
+    "BuildDirectory: ${bin}\n"
+    "SourceDirectory: ${src}\n")
+  file(WRITE "${bin}/CTestTestfile.cmake" "
+add_test(print-env \"${CMAKE_COMMAND}\" -E environment)
+set_tests_properties(print-env PROPERTIES PASS_REGULAR_EXPRESSION \"DASHBOARD_PRESET_ENV=from-preset\")
+")
+  set(RunCMake_TEST_SOURCE_DIR "${src}")
+  set(RunCMake_TEST_BINARY_DIR "${bin}")
+  set(RunCMake_TEST_NO_CLEAN 1)
+  run_cmake_command(TestPresetCLIVarEnvironment
+    ${CMAKE_CTEST_COMMAND}
+    -M Experimental
+    -D "CTEST_PRESET=my-test-preset"
+    -T Test
+    -V)
+endblock()
+
+# CTEST_PARALLEL_LEVEL set by a test preset's environment is respected.
+block()
+  set(src "${RunCMake_BINARY_DIR}/TestPresetParallelLevelEnvironment")
+  set(bin "${RunCMake_BINARY_DIR}/TestPresetParallelLevelEnvironment-build")
+  file(REMOVE_RECURSE "${src}" "${bin}")
+  file(MAKE_DIRECTORY "${src}" "${bin}")
+  configure_file("${RunCMake_SOURCE_DIR}/TestPresetParallelLevelEnvironment-CMakePresets.json.in"
+                 "${src}/CMakePresets.json" @ONLY)
+  file(WRITE "${bin}/DartConfiguration.tcl"
+    "BuildDirectory: ${bin}\n"
+    "SourceDirectory: ${src}\n")
+  file(WRITE "${bin}/CTestTestfile.cmake" "
+foreach(i RANGE 1 6)
+  add_test(test\${i} \"${CMAKE_COMMAND}\" -E true)
+endforeach()
+")
+  set(RunCMake_TEST_SOURCE_DIR "${src}")
+  set(RunCMake_TEST_BINARY_DIR "${bin}")
+  set(RunCMake_TEST_NO_CLEAN 1)
+  # Spoof a number of processors to make these tests predictable.
+  set(ENV{__CTEST_FAKE_PROCESSOR_COUNT_FOR_TESTING} 1)
+  run_cmake_command(TestPresetParallelLevelEnvironment
+    ${CMAKE_CTEST_COMMAND}
+    -M Experimental
+    -D "CTEST_PRESET=my-test-preset"
+    -T Test)
+  unset(ENV{__CTEST_FAKE_PROCESSOR_COUNT_FOR_TESTING})
+endblock()
+
+# CTEST_NO_TESTS_ACTION set by a test preset's environment is respected.
+block()
+  set(src "${RunCMake_BINARY_DIR}/TestPresetNoTestsActionEnvironment")
+  set(bin "${RunCMake_BINARY_DIR}/TestPresetNoTestsActionEnvironment-build")
+  file(REMOVE_RECURSE "${src}" "${bin}")
+  file(MAKE_DIRECTORY "${src}" "${bin}")
+  configure_file("${RunCMake_SOURCE_DIR}/TestPresetNoTestsActionEnvironment-CMakePresets.json.in"
+                 "${src}/CMakePresets.json" @ONLY)
+  file(WRITE "${bin}/DartConfiguration.tcl"
+    "BuildDirectory: ${bin}\n"
+    "SourceDirectory: ${src}\n")
+  file(WRITE "${bin}/CTestTestfile.cmake" "")
+  set(RunCMake_TEST_SOURCE_DIR "${src}")
+  set(RunCMake_TEST_BINARY_DIR "${bin}")
+  set(RunCMake_TEST_NO_CLEAN 1)
+  run_cmake_command(TestPresetNoTestsActionEnvironment
+    ${CMAKE_CTEST_COMMAND}
+    -M Experimental
+    -D "CTEST_PRESET=my-test-preset"
+    -T Test)
+endblock()
+
 # Test --output-junit
 function(run_output_junit)
   set(RunCMake_TEST_BINARY_DIR ${RunCMake_BINARY_DIR}/output-junit)
@@ -643,6 +965,21 @@ set_tests_properties(test5 PROPERTIES  SKIP_REGULAR_EXPRESSION \"please skip\")
   run_cmake_command(output-junit ${CMAKE_CTEST_COMMAND} --output-junit "${RunCMake_TEST_BINARY_DIR}/junit.xml")
 endfunction()
 run_output_junit()
+
+function(run_output_junit_invalid)
+  set(RunCMake_TEST_BINARY_DIR ${RunCMake_BINARY_DIR}/output-junit-invalid)
+  set(RunCMake_TEST_NO_CLEAN 1)
+  file(REMOVE_RECURSE "${RunCMake_TEST_BINARY_DIR}")
+  file(MAKE_DIRECTORY "${RunCMake_TEST_BINARY_DIR}")
+  file(WRITE "${RunCMake_TEST_BINARY_DIR}/CTestTestfile.cmake" "
+add_test(test1 \"${CMAKE_COMMAND}\" -E true)
+")
+  set(output_dir "${RunCMake_TEST_BINARY_DIR}/not-a-dir")
+  file(WRITE "${output_dir}" "")
+  set(output_file "${output_dir}/junit.xml")
+  run_cmake_command(output-junit-invalid ${CMAKE_CTEST_COMMAND} --output-junit "${output_file}")
+endfunction()
+run_output_junit_invalid()
 
 run_cmake_command(invalid-ctest-argument ${CMAKE_CTEST_COMMAND} --not-a-valid-ctest-argument)
 
@@ -702,4 +1039,124 @@ endforeach()
 ")
   run_cmake_command(ScheduleRandomSeed1 ${CMAKE_CTEST_COMMAND} --schedule-random --schedule-random-seed 42)
   run_cmake_command(ScheduleRandomSeed2 ${CMAKE_CTEST_COMMAND} --schedule-random --schedule-random-seed 42)
+endblock()
+
+function(run_PassthroughTest case)
+  set(RunCMake_TEST_BINARY_DIR ${RunCMake_BINARY_DIR}/Passthrough-${case})
+  set(RunCMake_TEST_NO_CLEAN 1)
+  file(REMOVE_RECURSE "${RunCMake_TEST_BINARY_DIR}")
+  file(MAKE_DIRECTORY "${RunCMake_TEST_BINARY_DIR}")
+  file(WRITE "${RunCMake_TEST_BINARY_DIR}/CTestTestfile.cmake" "
+add_test(echo_test \"${CMAKE_COMMAND}\" -E echo \"base_output\")
+add_test(echo_test2 \"${CMAKE_COMMAND}\" -E echo \"second_test\")
+")
+  run_cmake_command(Passthrough-${case} ${CMAKE_CTEST_COMMAND} ${ARGN})
+endfunction()
+
+# Basic passthrough
+run_PassthroughTest(basic -V -- --extra-flag)
+# Multiple passthrough args
+run_PassthroughTest(multiple -V -- --flag1 --flag2 value)
+# Passthrough with -R filter (only echo_test2 should run)
+run_PassthroughTest(with-filter -V -R echo_test2 -- --extra)
+# Empty passthrough (bare --)
+run_PassthroughTest(empty -V --)
+# Passthrough args that look like ctest flags
+run_PassthroughTest(ctest-flags -V -- -R --verbose)
+# -- rejected with --build-and-test
+run_cmake_command(Passthrough-build-and-test-error ${CMAKE_CTEST_COMMAND}
+  --build-and-test
+    ${RunCMake_BINARY_DIR}/Passthrough-build-and-test-error/does-not-exist
+    ${RunCMake_BINARY_DIR}/Passthrough-build-and-test-error/does-not-exist
+  --build-generator "None" -- --extra-flag)
+# bare -- rejected with --build-and-test
+run_cmake_command(Passthrough-build-and-test-empty-error ${CMAKE_CTEST_COMMAND}
+  --build-and-test
+    ${RunCMake_BINARY_DIR}/Passthrough-build-and-test-empty-error/does-not-exist
+    ${RunCMake_BINARY_DIR}/Passthrough-build-and-test-empty-error/does-not-exist
+  --build-generator "None" --)
+
+block()
+  set(RunCMake_TEST_BINARY_DIR ${RunCMake_BINARY_DIR}/CoverageTool)
+  set(RunCMake_TEST_NO_CLEAN 1)
+  file(REMOVE_RECURSE "${RunCMake_TEST_BINARY_DIR}")
+  file(MAKE_DIRECTORY "${RunCMake_TEST_BINARY_DIR}")
+  file(WRITE "${RunCMake_TEST_BINARY_DIR}/DartConfiguration.tcl" "
+BuildDirectory: ${RunCMake_TEST_BINARY_DIR}
+CTestTestCoverageTool: LLVM-COV
+")
+  file(WRITE "${RunCMake_TEST_BINARY_DIR}/CTestTestfile.cmake" "
+add_test(test1 \"${CMAKE_COMMAND}\" -E true)
+")
+  run_cmake_command(CoverageTool ${CMAKE_CTEST_COMMAND} -V)
+  run_cmake_command(CoverageTool-T-Test ${CMAKE_CTEST_COMMAND} -V -T Test)
+endblock()
+
+# Verify that CTEST_* variables defined via the command-line are visible
+# from the CTest script.
+run_cmake_command(DashD-ScriptVars
+  ${CMAKE_CTEST_COMMAND}
+  "-S" "${RunCMake_SOURCE_DIR}/DashD-ScriptVars.cmake"
+  "-D" "CTEST_BUILD_NAME=cli-build-name"
+  "-D" "CTEST_SITE=cli-site"
+  "-D" "CTEST_BUILD_FLAGS=-O2 -Wall"
+  "-D" "CTEST_BUILD_TARGET=my-target"
+  "-D" "CTEST_CMAKE_GENERATOR=Ninja"
+  "-D" "CTEST_EXTRA_COVERAGE_GLOB=**/*.gcov"
+  "-D" "CTEST_TIME_LIMIT=3600"
+  )
+
+# Verify that CTEST_* variables defined via the command-line override
+# settings from the dashboard configuration file.
+block()
+  set(RunCMake_TEST_BINARY_DIR ${RunCMake_BINARY_DIR}/DashD-DashboardVar-build)
+  set(RunCMake_TEST_NO_CLEAN 1)
+  file(REMOVE_RECURSE "${RunCMake_TEST_BINARY_DIR}")
+  file(MAKE_DIRECTORY "${RunCMake_TEST_BINARY_DIR}")
+  file(WRITE "${RunCMake_TEST_BINARY_DIR}/DartConfiguration.tcl"
+    "BuildName: original-build-name\nSite: original-site\nSourceDirectory: ${RunCMake_TEST_BINARY_DIR}\n")
+  run_cmake_command(DashD-DashboardVar
+    ${CMAKE_CTEST_COMMAND} -M Experimental -T Start
+    -D CTEST_BUILD_NAME=cli-build-name
+    )
+endblock()
+
+# Test CTEST_SUBMIT_PARTS: a valid part name reaches the network submission step.
+block()
+  set(RunCMake_TEST_BINARY_DIR ${RunCMake_BINARY_DIR}/SubmitParts-valid-build)
+  set(RunCMake_TEST_NO_CLEAN 1)
+  file(REMOVE_RECURSE "${RunCMake_TEST_BINARY_DIR}")
+  file(MAKE_DIRECTORY "${RunCMake_TEST_BINARY_DIR}")
+  file(WRITE "${RunCMake_TEST_BINARY_DIR}/DartConfiguration.tcl"
+    "SourceDirectory: ${RunCMake_TEST_BINARY_DIR}\n"
+    "BuildDirectory: ${RunCMake_TEST_BINARY_DIR}\n"
+    "DropMethod: https\n"
+    "DropSite: badhostname.invalid\n"
+    "DropLocation: /submit.php?project=Test\n"
+    "CTestSubmitRetryCount: 0\n"
+  )
+  run_cmake_command(SubmitParts-valid-ctest
+    ${CMAKE_CTEST_COMMAND} -M Experimental -T Start -T Submit -VV
+    -D CTEST_SUBMIT_PARTS=Done
+  )
+endblock()
+
+# Test CTEST_SUBMIT_PARTS: an invalid part name produces a validation error.
+block()
+  set(RunCMake_TEST_BINARY_DIR ${RunCMake_BINARY_DIR}/SubmitParts-badpart-build)
+  set(RunCMake_TEST_NO_CLEAN 1)
+  file(REMOVE_RECURSE "${RunCMake_TEST_BINARY_DIR}")
+  file(MAKE_DIRECTORY "${RunCMake_TEST_BINARY_DIR}")
+  file(WRITE "${RunCMake_TEST_BINARY_DIR}/DartConfiguration.tcl"
+    "SourceDirectory: ${RunCMake_TEST_BINARY_DIR}\n"
+    "BuildDirectory: ${RunCMake_TEST_BINARY_DIR}\n"
+    "DropMethod: https\n"
+    "DropSite: badhostname.invalid\n"
+    "DropLocation: /submit.php?project=Test\n"
+    "CTestSubmitRetryCount: 0\n"
+  )
+  run_cmake_command(SubmitParts-badpart-ctest
+    ${CMAKE_CTEST_COMMAND} -M Experimental -T Start -T Submit
+    -D CTEST_SUBMIT_PARTS=BadPart
+  )
 endblock()

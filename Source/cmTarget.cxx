@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <set>
@@ -21,8 +22,10 @@
 #include "cmAlgorithms.h"
 #include "cmCustomCommand.h"
 #include "cmFileSet.h"
+#include "cmFileSetMetadata.h"
 #include "cmFindPackageStack.h"
 #include "cmGeneratorExpression.h"
+#include "cmGeneratorTarget.h"
 #include "cmGlobalGenerator.h"
 #include "cmList.h"
 #include "cmListFileCache.h"
@@ -98,18 +101,18 @@ cmValue cmTargetPropertyComputer::GetSources<cmTarget>(cmTarget const* tgt)
 namespace {
 struct FileSetEntries
 {
-  FileSetEntries(cm::static_string_view propertyName)
+  FileSetEntries(cm::string_view propertyName)
     : PropertyName(propertyName)
   {
   }
 
-  cm::static_string_view const PropertyName;
+  cm::string_view const PropertyName;
   std::vector<BT<std::string>> Entries;
 };
 
 struct FileSetType
 {
-  FileSetType(cm::static_string_view typeName,
+  FileSetType(cm::string_view typeName,
               cm::static_string_view defaultDirectoryProperty,
               cm::static_string_view defaultPathProperty,
               cm::static_string_view directoryPrefix,
@@ -131,7 +134,7 @@ struct FileSetType
   {
   }
 
-  cm::static_string_view const TypeName;
+  cm::string_view const TypeName;
   cm::static_string_view const DefaultDirectoryProperty;
   cm::static_string_view const DefaultPathProperty;
   cm::static_string_view const DirectoryPrefix;
@@ -157,7 +160,7 @@ struct FileSetType
                                           cmTargetInternals const* impl,
                                           std::string const& prop) const;
 
-  void AddFileSet(std::string const& name, cmFileSetVisibility vis,
+  void AddFileSet(std::string const& name, cm::FileSetMetadata::Visibility vis,
                   cmListFileBacktrace bt);
 };
 
@@ -378,6 +381,10 @@ TargetProperty const StaticTargetProperties[] = {
   { "Swift_LANGUAGE_VERSION"_s, IC::CanCompileSources },
   { "Swift_MODULE_DIRECTORY"_s, IC::CanCompileSources },
   { "Swift_COMPILATION_MODE"_s, IC::CanCompileSources },
+  { "Swift_SEPARATE_MODULE_EMISSION"_s, IC::CanCompileSources },
+  // ---- Rust
+  { "Rust_EDITION"_s, IC::CanCompileSources },
+  { "Rust_MAIN_CRATE_ROOT"_s, IC::CanCompileSources },
   // ---- moc
   { "AUTOMOC"_s, IC::CanCompileSources },
   { "AUTOMOC_COMPILER_PREDEFINES"_s, IC::CanCompileSources },
@@ -419,6 +426,8 @@ TargetProperty const StaticTargetProperties[] = {
   { "BUILD_WITH_INSTALL_NAME_DIR"_s, IC::CanCompileSources },
   // ---- Install
   { "INSTALL_NAME_DIR"_s, IC::CanCompileSources },
+  { "INSTALL_OBJECT_NAME_STRATEGY"_s, IC::CanCompileSources },
+  { "INSTALL_OBJECT_ONLY_USE_DESTINATION"_s, IC::CanCompileSources },
   { "INSTALL_REMOVE_ENVIRONMENT_RPATH"_s, IC::CanCompileSources },
   { "INSTALL_RPATH"_s, ""_s, IC::CanCompileSources },
   { "INSTALL_RPATH_USE_LINK_PATH"_s, "OFF"_s, IC::CanCompileSources },
@@ -449,11 +458,9 @@ TargetProperty const StaticTargetProperties[] = {
   // ---- C++
   { "CXX_LINKER_LAUNCHER"_s, IC::CanCompileSources },
   // ---- CUDA
-  { "CUDA_LINKER_LAUNCHER"_s, IC::CanCompileSources },
   { "CUDA_RESOLVE_DEVICE_SYMBOLS"_s, IC::CanCompileSources },
   { "CUDA_RUNTIME_LIBRARY"_s, IC::CanCompileSources },
   // ---- HIP
-  { "HIP_LINKER_LAUNCHER"_s, IC::CanCompileSources },
   { "HIP_RUNTIME_LIBRARY"_s, IC::CanCompileSources },
   // ---- Objective C
   { "OBJC_LINKER_LAUNCHER"_s, IC::CanCompileSources },
@@ -463,6 +470,7 @@ TargetProperty const StaticTargetProperties[] = {
   { "Fortran_LINKER_LAUNCHER"_s, IC::CanCompileSources },
 
   // Static analysis
+  { "SKIP_LINTING"_s, IC::CanCompileSources },
   // -- C
   { "C_CLANG_TIDY"_s, IC::CanCompileSources },
   { "C_CLANG_TIDY_EXPORT_FIXES_DIR"_s, IC::CanCompileSources },
@@ -470,6 +478,7 @@ TargetProperty const StaticTargetProperties[] = {
   { "C_CPPCHECK"_s, IC::CanCompileSources },
   { "C_ICSTAT"_s, IC::CanCompileSources },
   { "C_INCLUDE_WHAT_YOU_USE"_s, IC::CanCompileSources },
+  { "C_PVS_STUDIO"_s, IC::CanCompileSources },
   // -- C++
   { "CXX_CLANG_TIDY"_s, IC::CanCompileSources },
   { "CXX_CLANG_TIDY_EXPORT_FIXES_DIR"_s, IC::CanCompileSources },
@@ -477,6 +486,7 @@ TargetProperty const StaticTargetProperties[] = {
   { "CXX_CPPCHECK"_s, IC::CanCompileSources },
   { "CXX_ICSTAT"_s, IC::CanCompileSources },
   { "CXX_INCLUDE_WHAT_YOU_USE"_s, IC::CanCompileSources },
+  { "CXX_PVS_STUDIO"_s, IC::CanCompileSources },
   // -- Objective C
   { "OBJC_CLANG_TIDY"_s, IC::CanCompileSources },
   { "OBJC_CLANG_TIDY_EXPORT_FIXES_DIR"_s, IC::CanCompileSources },
@@ -495,6 +505,7 @@ TargetProperty const StaticTargetProperties[] = {
   { "UNITY_BUILD_RELOCATABLE"_s, IC::CanCompileSources },
   { "OPTIMIZE_DEPENDENCIES"_s, IC::CanCompileSources },
   { "VERIFY_INTERFACE_HEADER_SETS"_s },
+  { "VERIFY_PRIVATE_HEADER_SETS"_s },
   // -- Android
   { "ANDROID_ANT_ADDITIONAL_OPTIONS"_s, IC::CanCompileSources },
   { "ANDROID_PROCESS_MAX"_s, IC::CanCompileSources },
@@ -583,12 +594,23 @@ TargetProperty const StaticTargetProperties[] = {
 #undef COMMON_LANGUAGE_PROPERTIES
 #undef IC
 #undef R
+
+cmValue copyProperty(cmTarget const* src, cmTarget* dst,
+                     std::string const& prop)
+{
+  cmValue value = src->GetProperty(prop);
+  // Always set the property; it may have been explicitly unset.
+  dst->SetProperty(prop, value);
+  return value;
+};
+
 }
 
 class cmTargetInternals
 {
 public:
   cmStateEnums::TargetType TargetType;
+  cmTarget::Origin Origin = cmTarget::Origin::Unknown;
   cmMakefile* Makefile;
   cmPolicies::PolicyMap PolicyMap;
   cmTarget const* TemplateTarget;
@@ -604,6 +626,8 @@ public:
   bool IsAndroid;
   bool BuildInterfaceIncludesAppended;
   bool PerConfig;
+  bool IsSymbolic;
+  bool IsForTryCompile{ false };
   cmTarget::Visibility TargetVisibility;
   std::set<BT<std::pair<std::string, bool>>> Utilities;
   std::set<std::string> CodegenDependencies;
@@ -640,8 +664,7 @@ public:
   UsageRequirementProperty ImportedCxxModulesCompileOptions;
   UsageRequirementProperty ImportedCxxModulesLinkLibraries;
 
-  FileSetType HeadersFileSets;
-  FileSetType CxxModulesFileSets;
+  std::unordered_map<cm::string_view, FileSetType> FileSetTypes;
 
   cmTargetInternals();
 
@@ -695,17 +718,25 @@ cmTargetInternals::cmTargetInternals()
       "IMPORTED_CXX_MODULES_COMPILE_FEATURES"_s)
   , ImportedCxxModulesCompileOptions("IMPORTED_CXX_MODULES_COMPILE_OPTIONS"_s)
   , ImportedCxxModulesLinkLibraries("IMPORTED_CXX_MODULES_LINK_LIBRARIES"_s)
-  , HeadersFileSets("HEADERS"_s, "HEADER_DIRS"_s, "HEADER_SET"_s,
-                    "HEADER_DIRS_"_s, "HEADER_SET_"_s, "Header"_s,
-                    "The default header set"_s, "Header set"_s,
-                    FileSetEntries("HEADER_SETS"_s),
-                    FileSetEntries("INTERFACE_HEADER_SETS"_s))
-  , CxxModulesFileSets("CXX_MODULES"_s, "CXX_MODULE_DIRS"_s,
-                       "CXX_MODULE_SET"_s, "CXX_MODULE_DIRS_"_s,
-                       "CXX_MODULE_SET_"_s, "C++ module"_s,
-                       "The default C++ module set"_s, "C++ module set"_s,
-                       FileSetEntries("CXX_MODULE_SETS"_s),
-                       FileSetEntries("INTERFACE_CXX_MODULE_SETS"_s))
+  , FileSetTypes{ { cm::FileSetMetadata::HEADERS,
+                    { cm::FileSetMetadata::HEADERS, "HEADER_DIRS"_s,
+                      "HEADER_SET"_s, "HEADER_DIRS_"_s, "HEADER_SET_"_s,
+                      "Header"_s, "The default header set"_s, "Header set"_s,
+                      FileSetEntries{ "HEADER_SETS"_s },
+                      FileSetEntries{ "INTERFACE_HEADER_SETS"_s } } },
+                  { cm::FileSetMetadata::SOURCES,
+                    { cm::FileSetMetadata::SOURCES, "SOURCE_DIRS"_s,
+                      "SOURCE_SET"_s, "SOURCE_DIRS_"_s, "SOURCE_SET_"_s,
+                      "Source"_s, "The default source set"_s, "Source set"_s,
+                      FileSetEntries{ "SOURCE_SETS"_s },
+                      FileSetEntries{ "INTERFACE_SOURCE_SETS"_s } } },
+                  { cm::FileSetMetadata::CXX_MODULES,
+                    { cm::FileSetMetadata::CXX_MODULES, "CXX_MODULE_DIRS"_s,
+                      "CXX_MODULE_SET"_s, "CXX_MODULE_DIRS_"_s,
+                      "CXX_MODULE_SET_"_s, "C++ module"_s,
+                      "The default C++ module set"_s, "C++ module set"_s,
+                      FileSetEntries{ "CXX_MODULE_SETS"_s },
+                      FileSetEntries{ "INTERFACE_CXX_MODULE_SETS"_s } } } }
 {
 }
 
@@ -794,13 +825,14 @@ std::pair<bool, cmValue> FileSetType::ReadProperties(
   return { did_read, value };
 }
 
-void FileSetType::AddFileSet(std::string const& name, cmFileSetVisibility vis,
+void FileSetType::AddFileSet(std::string const& name,
+                             cm::FileSetMetadata::Visibility vis,
                              cmListFileBacktrace bt)
 {
-  if (cmFileSetVisibilityIsForSelf(vis)) {
+  if (cm::FileSetMetadata::VisibilityIsForSelf(vis)) {
     this->SelfEntries.Entries.emplace_back(name, bt);
   }
-  if (cmFileSetVisibilityIsForInterface(vis)) {
+  if (cm::FileSetMetadata::VisibilityIsForInterface(vis)) {
     this->InterfaceEntries.Entries.emplace_back(name, std::move(bt));
   }
 }
@@ -881,6 +913,7 @@ cmTarget::cmTarget(std::string const& name, cmStateEnums::TargetType type,
   this->impl->IsAIX = false;
   this->impl->IsApple = false;
   this->impl->IsAndroid = false;
+  this->impl->IsSymbolic = false;
   this->impl->TargetVisibility = vis;
   this->impl->BuildInterfaceIncludesAppended = false;
   this->impl->PerConfig = (perConfig == PerConfig::Yes);
@@ -1092,11 +1125,13 @@ cmTarget::cmTarget(std::string const& name, cmStateEnums::TargetType type,
   }
 
   for (auto const& prop : mf->GetState()->GetPropertyDefinitions().GetMap()) {
-    if (prop.first.second == cmProperty::TARGET &&
-        !prop.second.GetInitializeFromVariable().empty()) {
-      if (auto value =
-            mf->GetDefinition(prop.second.GetInitializeFromVariable())) {
-        this->SetProperty(prop.first.first, value);
+    auto iter = prop.second.find(cmProperty::TARGET);
+    if (iter != prop.second.end()) {
+      if (!iter->second.GetInitializeFromVariable().empty()) {
+        if (auto value =
+              mf->GetDefinition(iter->second.GetInitializeFromVariable())) {
+          this->SetProperty(prop.first, value);
+        }
       }
     }
   }
@@ -1110,6 +1145,18 @@ cmTarget& cmTarget::operator=(cmTarget&&) noexcept = default;
 cmStateEnums::TargetType cmTarget::GetType() const
 {
   return this->impl->TargetType;
+}
+
+void cmTarget::SetOrigin(Origin origin)
+{
+  assert(origin != cmTarget::Origin::Unknown);
+  assert(this->impl->Origin == cmTarget::Origin::Unknown);
+  this->impl->Origin = origin;
+}
+
+cmTarget::Origin cmTarget::GetOrigin() const
+{
+  return this->impl->Origin;
 }
 
 cmMakefile* cmTarget::GetMakefile() const
@@ -1613,7 +1660,7 @@ std::set<std::string> const& cmTarget::GetSystemIncludeDirectories() const
 }
 
 void cmTarget::AddInstallIncludeDirectories(cmTargetExport const& te,
-                                            cmStringRange const& incs)
+                                            cmStringRange incs)
 {
   std::copy(
     incs.begin(), incs.end(),
@@ -1641,9 +1688,19 @@ cmBTStringRange cmTarget::GetCompileOptionsEntries() const
   return cmMakeRange(this->impl->CompileOptions.Entries);
 }
 
+cmBTStringRange cmTarget::GetImportedCxxModulesCompileOptionsEntries() const
+{
+  return cmMakeRange(this->impl->ImportedCxxModulesCompileOptions.Entries);
+}
+
 cmBTStringRange cmTarget::GetCompileFeaturesEntries() const
 {
   return cmMakeRange(this->impl->CompileFeatures.Entries);
+}
+
+cmBTStringRange cmTarget::GetImportedCxxModulesCompileFeaturesEntries() const
+{
+  return cmMakeRange(this->impl->ImportedCxxModulesCompileFeatures.Entries);
 }
 
 cmBTStringRange cmTarget::GetCompileDefinitionsEntries() const
@@ -1691,59 +1748,102 @@ cmBTStringRange cmTarget::GetLinkInterfaceDirectExcludeEntries() const
   return cmMakeRange(this->impl->InterfaceLinkLibrariesDirectExclude.Entries);
 }
 
+void cmTarget::CopyUsageEffects(cmGeneratorTarget const* gt,
+                                std::string const& config)
+{
+  // Normal targets cannot be the target of a copy.
+  assert(!this->IsNormal());
+  // Imported targets cannot be the target of a copy.
+  assert(!this->IsImported());
+
+  auto const* tgt = gt->Target;
+
+  // Only imported or normal targets can be the source of a copy.
+  assert(tgt->IsImported() || tgt->IsNormal());
+
+  this->impl->CompileFeatures.Entries.clear();
+  this->impl->CompileOptions.Entries.clear();
+
+  if (tgt->IsImported()) {
+    this->impl->CompileFeatures.CopyFromEntries(
+      cmMakeRange(tgt->impl->ImportedCxxModulesCompileFeatures.Entries));
+    this->impl->CompileOptions.CopyFromEntries(
+      cmMakeRange(tgt->impl->ImportedCxxModulesCompileOptions.Entries));
+  } else {
+    this->impl->CompileFeatures.CopyFromEntries(
+      cmMakeRange(gt->GetCompileFeatures(config)));
+    this->impl->CompileOptions.CopyFromEntries(
+      cmMakeRange(gt->GetCompileOptions(config, "CXX")));
+  }
+
+  cmValue langStd = gt->GetLanguageStandard("CXX", config);
+  if (langStd) {
+    this->SetProperty("CXX_STANDARD", *langStd);
+  }
+  copyProperty(tgt, this, "CXX_EXTENSIONS");
+  copyProperty(tgt, this, "CXX_STANDARD_REQUIRED");
+}
+
 void cmTarget::CopyPolicyStatuses(cmTarget const* tgt)
 {
   // Normal targets cannot be the target of a copy.
   assert(!this->IsNormal());
   // Imported targets cannot be the target of a copy.
   assert(!this->IsImported());
-  // Only imported targets can be the source of a copy.
-  assert(tgt->IsImported());
+
+  // Only imported or normal targets can be the source of a copy.
+  assert(tgt->IsImported() || tgt->IsNormal());
 
   this->impl->PolicyMap = tgt->impl->PolicyMap;
   this->impl->TemplateTarget = tgt;
 }
 
-void cmTarget::CopyImportedCxxModulesEntries(cmTarget const* tgt)
+void cmTarget::CopyCxxModulesEntries(cmTarget const* tgt)
 {
   // Normal targets cannot be the target of a copy.
   assert(!this->IsNormal());
   // Imported targets cannot be the target of a copy.
   assert(!this->IsImported());
-  // Only imported targets can be the source of a copy.
-  assert(tgt->IsImported());
+  // Only imported or normal targets can be the source of a copy.
+  assert(tgt->IsImported() || tgt->IsNormal());
 
   this->impl->IncludeDirectories.Entries.clear();
-  this->impl->IncludeDirectories.CopyFromEntries(
-    cmMakeRange(tgt->impl->ImportedCxxModulesIncludeDirectories.Entries));
   this->impl->CompileDefinitions.Entries.clear();
-  this->impl->CompileDefinitions.CopyFromEntries(
-    cmMakeRange(tgt->impl->ImportedCxxModulesCompileDefinitions.Entries));
-  this->impl->CompileFeatures.Entries.clear();
-  this->impl->CompileFeatures.CopyFromEntries(
-    cmMakeRange(tgt->impl->ImportedCxxModulesCompileFeatures.Entries));
-  this->impl->CompileOptions.Entries.clear();
-  this->impl->CompileOptions.CopyFromEntries(
-    cmMakeRange(tgt->impl->ImportedCxxModulesCompileOptions.Entries));
   this->impl->LinkLibraries.Entries.clear();
-  this->impl->LinkLibraries.CopyFromEntries(
-    cmMakeRange(tgt->impl->ImportedCxxModulesLinkLibraries.Entries));
+
+  if (tgt->IsImported()) {
+    this->impl->IncludeDirectories.CopyFromEntries(
+      cmMakeRange(tgt->impl->ImportedCxxModulesIncludeDirectories.Entries));
+    this->impl->CompileDefinitions.CopyFromEntries(
+      cmMakeRange(tgt->impl->ImportedCxxModulesCompileDefinitions.Entries));
+    this->impl->LinkLibraries.CopyFromEntries(
+      cmMakeRange(tgt->impl->ImportedCxxModulesLinkLibraries.Entries));
+  } else {
+    this->impl->IncludeDirectories.CopyFromEntries(
+      cmMakeRange(tgt->impl->IncludeDirectories.Entries));
+    this->impl->CompileDefinitions.CopyFromEntries(
+      cmMakeRange(tgt->impl->CompileDefinitions.Entries));
+    this->impl->LinkLibraries.CopyFromEntries(
+      cmMakeRange(tgt->impl->LinkLibraries.Entries));
+  }
 
   // Copy the C++ module fileset entries from `tgt`'s `INTERFACE` to this
   // target's `PRIVATE`.
-  this->impl->CxxModulesFileSets.SelfEntries.Entries.clear();
-  this->impl->CxxModulesFileSets.SelfEntries.Entries =
-    tgt->impl->CxxModulesFileSets.InterfaceEntries.Entries;
+  auto& entries = this->impl->FileSetTypes.at(cm::FileSetMetadata::CXX_MODULES)
+                    .SelfEntries.Entries;
+  entries.clear();
+  entries = tgt->impl->FileSetTypes.at(cm::FileSetMetadata::CXX_MODULES)
+              .InterfaceEntries.Entries;
 }
 
-void cmTarget::CopyImportedCxxModulesProperties(cmTarget const* tgt)
+void cmTarget::CopyCxxModulesProperties(cmTarget const* tgt)
 {
   // Normal targets cannot be the target of a copy.
   assert(!this->IsNormal());
   // Imported targets cannot be the target of a copy.
   assert(!this->IsImported());
-  // Only imported targets can be the source of a copy.
-  assert(tgt->IsImported());
+  // Only imported or normal targets can be the source of a copy.
+  assert(tgt->IsImported() || tgt->IsNormal());
 
   // The list of properties that are relevant here include:
   // - compilation-specific properties for any language or platform
@@ -1777,9 +1877,6 @@ void cmTarget::CopyImportedCxxModulesProperties(cmTarget const* tgt)
     // -- Language
     // ---- C++
     "CXX_COMPILER_LAUNCHER",
-    "CXX_STANDARD",
-    "CXX_STANDARD_REQUIRED",
-    "CXX_EXTENSIONS",
     "CXX_VISIBILITY_PRESET",
     "CXX_MODULE_STD",
 
@@ -1790,6 +1887,8 @@ void cmTarget::CopyImportedCxxModulesProperties(cmTarget const* tgt)
     "CXX_CPPCHECK",
     "CXX_ICSTAT",
     "CXX_INCLUDE_WHAT_YOU_USE",
+    "CXX_PVS_STUDIO",
+    "SKIP_LINTING",
 
     // Build graph properties
     "EXCLUDE_FROM_ALL",
@@ -1814,15 +1913,8 @@ void cmTarget::CopyImportedCxxModulesProperties(cmTarget const* tgt)
     "SYSTEM",
   };
 
-  auto copyProperty = [this, tgt](std::string const& prop) -> cmValue {
-    cmValue value = tgt->GetProperty(prop);
-    // Always set the property; it may have been explicitly unset.
-    this->SetProperty(prop, value);
-    return value;
-  };
-
   for (auto const& prop : propertiesToCopy) {
-    copyProperty(prop);
+    copyProperty(tgt, this, prop);
   }
 
   static cm::static_string_view const perConfigPropertiesToCopy[] = {
@@ -1837,12 +1929,13 @@ void cmTarget::CopyImportedCxxModulesProperties(cmTarget const* tgt)
   for (std::string const& configName : configNames) {
     std::string configUpper = cmSystemTools::UpperCase(configName);
     for (auto const& perConfigProp : perConfigPropertiesToCopy) {
-      copyProperty(cmStrCat(perConfigProp, configUpper));
+      copyProperty(tgt, this, cmStrCat(perConfigProp, configUpper));
     }
   }
 
   if (this->GetGlobalGenerator()->IsXcode()) {
-    cmValue xcodeGenerateScheme = copyProperty("XCODE_GENERATE_SCHEME");
+    cmValue xcodeGenerateScheme =
+      copyProperty(tgt, this, "XCODE_GENERATE_SCHEME");
 
     // TODO: Make sure these show up on the imported target in the first place
     // XCODE_ATTRIBUTE_???
@@ -1872,31 +1965,33 @@ void cmTarget::CopyImportedCxxModulesProperties(cmTarget const* tgt)
       };
 
       for (auto const& xcodeProperty : xcodeSchemePropertiesToCopy) {
-        copyProperty(xcodeProperty);
+        copyProperty(tgt, this, xcodeProperty);
       }
 #endif
     }
   }
 }
 
-cmBTStringRange cmTarget::GetHeaderSetsEntries() const
-{
-  return cmMakeRange(this->impl->HeadersFileSets.SelfEntries.Entries);
+namespace {
+std::vector<BT<std::string>> EmptyEntries;
 }
 
-cmBTStringRange cmTarget::GetCxxModuleSetsEntries() const
+cmBTStringRange cmTarget::GetFileSetsEntries(cm::string_view type) const
 {
-  return cmMakeRange(this->impl->CxxModulesFileSets.SelfEntries.Entries);
+  if (cm::contains(this->impl->FileSetTypes, type)) {
+    return cmMakeRange(this->impl->FileSetTypes.at(type).SelfEntries.Entries);
+  }
+  return cmMakeRange(EmptyEntries);
 }
 
-cmBTStringRange cmTarget::GetInterfaceHeaderSetsEntries() const
+cmBTStringRange cmTarget::GetInterfaceFileSetsEntries(
+  cm::string_view type) const
 {
-  return cmMakeRange(this->impl->HeadersFileSets.InterfaceEntries.Entries);
-}
-
-cmBTStringRange cmTarget::GetInterfaceCxxModuleSetsEntries() const
-{
-  return cmMakeRange(this->impl->CxxModulesFileSets.InterfaceEntries.Entries);
+  if (cm::contains(this->impl->FileSetTypes, type)) {
+    return cmMakeRange(
+      this->impl->FileSetTypes.at(type).InterfaceEntries.Entries);
+  }
+  return cmMakeRange(EmptyEntries);
 }
 
 namespace {
@@ -1911,7 +2006,6 @@ MAKE_PROP(COMPILE_DEFINITIONS);
 MAKE_PROP(COMPILE_FEATURES);
 MAKE_PROP(COMPILE_OPTIONS);
 MAKE_PROP(PRECOMPILE_HEADERS);
-MAKE_PROP(PRECOMPILE_HEADERS_REUSE_FROM);
 MAKE_PROP(CUDA_CUBIN_COMPILATION);
 MAKE_PROP(CUDA_FATBIN_COMPILATION);
 MAKE_PROP(CUDA_OPTIX_COMPILATION);
@@ -1930,6 +2024,7 @@ MAKE_PROP(LINK_LIBRARIES);
 MAKE_PROP(MANUALLY_ADDED_DEPENDENCIES);
 MAKE_PROP(NAME);
 MAKE_PROP(SOURCES);
+MAKE_PROP(SYMBOLIC);
 MAKE_PROP(TYPE);
 MAKE_PROP(BINARY_DIR);
 MAKE_PROP(SOURCE_DIR);
@@ -2001,10 +2096,8 @@ struct ReadOnlyProperty
     } else {
       switch (target->GetPolicyStatus(*this->Policy)) {
         case cmPolicies::WARN:
-          context->IssueMessage(
-            MessageType::AUTHOR_WARNING,
-            cmPolicies::GetPolicyWarning(cmPolicies::CMP0160) + "\n" +
-              this->message(prop, target));
+          context->IssuePolicyWarning(cmPolicies::CMP0160, {},
+                                      this->message(prop, target));
           CM_FALLTHROUGH;
         case cmPolicies::OLD:
           readOnly = false;
@@ -2031,6 +2124,9 @@ bool IsSettableProperty(cmMakefile* context, cmTarget* target,
     { "MANUALLY_ADDED_DEPENDENCIES", { ROC::All } },
     { "NAME", { ROC::All } },
     { "SOURCES", { ROC::Imported } },
+    { "SOURCE_SETS", { ROC::All } },
+    { "INTERFACE_SOURCE_SETS", { ROC::All } },
+    { "SYMBOLIC", { ROC::All } },
     { "TYPE", { ROC::All } },
     { "ALIAS_GLOBAL", { ROC::All, cmPolicies::CMP0160 } },
     { "BINARY_DIR", { ROC::All, cmPolicies::CMP0160 } },
@@ -2049,6 +2145,11 @@ bool IsSettableProperty(cmMakefile* context, cmTarget* target,
   }
   return true;
 }
+}
+
+void cmTarget::SetSymbolic(bool const value)
+{
+  this->impl->IsSymbolic = value;
 }
 
 void cmTarget::SetProperty(std::string const& prop, cmValue value)
@@ -2084,14 +2185,9 @@ void cmTarget::SetProperty(std::string const& prop, cmValue value)
     }
   }
 
-  FileSetType* fileSetTypes[] = {
-    &this->impl->HeadersFileSets,
-    &this->impl->CxxModulesFileSets,
-  };
-
-  for (auto* fileSetType : fileSetTypes) {
-    if (fileSetType->WriteProperties(this, this->impl.get(), prop, value,
-                                     FileSetType::Action::Set)) {
+  for (auto& fileSetType : this->impl->FileSetTypes) {
+    if (fileSetType.second.WriteProperties(this, this->impl.get(), prop, value,
+                                           FileSetType::Action::Set)) {
       return;
     }
   }
@@ -2147,38 +2243,6 @@ void cmTarget::SetProperty(std::string const& prop, cmValue value)
       this->impl->Makefile->IssueMessage(MessageType::FATAL_ERROR, e);
       return;
     }
-  } else if (prop == propPRECOMPILE_HEADERS_REUSE_FROM) {
-    if (this->GetProperty("PRECOMPILE_HEADERS")) {
-      std::ostringstream e;
-      e << "PRECOMPILE_HEADERS property is already set on target (\""
-        << this->impl->Name << "\")\n";
-      this->impl->Makefile->IssueMessage(MessageType::FATAL_ERROR, e.str());
-      return;
-    }
-    auto* reusedTarget = this->impl->Makefile->GetCMakeInstance()
-                           ->GetGlobalGenerator()
-                           ->FindTarget(value);
-    if (!reusedTarget) {
-      std::string const e(
-        "PRECOMPILE_HEADERS_REUSE_FROM set with non existing target");
-      this->impl->Makefile->IssueMessage(MessageType::FATAL_ERROR, e);
-      return;
-    }
-
-    std::string reusedFrom = reusedTarget->GetSafeProperty(prop);
-    if (reusedFrom.empty()) {
-      reusedFrom = *value;
-    }
-
-    this->impl->Properties.SetProperty(prop, reusedFrom);
-
-    reusedTarget->SetProperty("COMPILE_PDB_NAME", reusedFrom);
-    reusedTarget->SetProperty("COMPILE_PDB_OUTPUT_DIRECTORY",
-                              cmStrCat(reusedFrom, ".dir/"));
-
-    cmValue tmp = reusedTarget->GetProperty("COMPILE_PDB_NAME");
-    this->SetProperty("COMPILE_PDB_NAME", tmp);
-    this->AddUtility(reusedFrom, false, this->impl->Makefile);
   } else if (prop == propC_STANDARD || prop == propCXX_STANDARD ||
              prop == propCUDA_STANDARD || prop == propHIP_STANDARD ||
              prop == propOBJC_STANDARD || prop == propOBJCXX_STANDARD) {
@@ -2208,15 +2272,6 @@ void cmTarget::AppendProperty(std::string const& prop,
                "imported targets (\"",
                this->impl->Name, "\")\n"));
   }
-  if (prop == propPRECOMPILE_HEADERS &&
-      this->GetProperty("PRECOMPILE_HEADERS_REUSE_FROM")) {
-    this->impl->Makefile->IssueMessage(
-      MessageType::FATAL_ERROR,
-      cmStrCat(
-        "PRECOMPILE_HEADERS_REUSE_FROM property is already set on target (\"",
-        this->impl->Name, "\")\n"));
-    return;
-  }
 
   UsageRequirementProperty* usageRequirements[] = {
     &this->impl->IncludeDirectories,
@@ -2245,14 +2300,9 @@ void cmTarget::AppendProperty(std::string const& prop,
     }
   }
 
-  FileSetType* fileSetTypes[] = {
-    &this->impl->HeadersFileSets,
-    &this->impl->CxxModulesFileSets,
-  };
-
-  for (auto* fileSetType : fileSetTypes) {
-    if (fileSetType->WriteProperties(this, this->impl.get(), prop, value,
-                                     FileSetType::Action::Append)) {
+  for (auto& fileSetType : this->impl->FileSetTypes) {
+    if (fileSetType.second.WriteProperties(this, this->impl.get(), prop, value,
+                                           FileSetType::Action::Append)) {
       return;
     }
   }
@@ -2432,8 +2482,7 @@ bool CheckLinkLibraryPattern(UsageRequirementProperty const& usage,
 }
 }
 
-void cmTarget::FinalizeTargetConfiguration(
-  cmBTStringRange const& compileDefinitions)
+void cmTarget::FinalizeTargetConfiguration(cmBTStringRange compileDefinitions)
 {
   if (this->GetType() == cmStateEnums::GLOBAL_TARGET) {
     return;
@@ -2632,6 +2681,7 @@ cmValue cmTarget::GetProperty(std::string const& prop) const
     propBINARY_DIR,
     propSOURCE_DIR,
     propSOURCES,
+    propSYMBOLIC,
     propINTERFACE_LINK_LIBRARIES,
     propINTERFACE_LINK_LIBRARIES_DIRECT,
     propINTERFACE_LINK_LIBRARIES_DIRECT_EXCLUDE,
@@ -2650,6 +2700,10 @@ cmValue cmTarget::GetProperty(std::string const& prop) const
         return nullptr;
       }
       return cmValue(propertyIter->second.Value);
+    }
+
+    if (prop == propSYMBOLIC) {
+      return this->IsSymbolic() ? cmValue(propTRUE) : cmValue(propFALSE);
     }
 
     UsageRequirementProperty const* usageRequirements[] = {
@@ -2724,13 +2778,9 @@ cmValue cmTarget::GetProperty(std::string const& prop) const
 
   // Check fileset properties.
   {
-    FileSetType* fileSetTypes[] = {
-      &this->impl->HeadersFileSets,
-      &this->impl->CxxModulesFileSets,
-    };
-
-    for (auto* fileSetType : fileSetTypes) {
-      auto value = fileSetType->ReadProperties(this, this->impl.get(), prop);
+    for (auto const& fileSetType : this->impl->FileSetTypes) {
+      auto value =
+        fileSetType.second.ReadProperties(this, this->impl.get(), prop);
       if (value.first) {
         return value.second;
       }
@@ -2784,6 +2834,11 @@ bool cmTarget::IsAIX() const
 bool cmTarget::IsApple() const
 {
   return this->impl->IsApple;
+}
+
+bool cmTarget::IsSymbolic() const
+{
+  return this->impl->IsSymbolic;
 }
 
 bool cmTarget::IsNormal() const
@@ -2913,6 +2968,16 @@ bool cmTarget::CanCompileSources() const
   return false;
 }
 
+void cmTarget::SetIsForTryCompile()
+{
+  this->impl->IsForTryCompile = true;
+}
+
+bool cmTarget::IsForTryCompile() const
+{
+  return this->impl->IsForTryCompile;
+}
+
 char const* cmTarget::GetSuffixVariableInternal(
   cmStateEnums::ArtifactType artifact) const
 {
@@ -3000,7 +3065,8 @@ char const* cmTarget::GetPrefixVariableInternal(
 }
 
 std::string cmTarget::ImportedGetFullPath(
-  std::string const& config, cmStateEnums::ArtifactType artifact) const
+  std::string const& config, cmStateEnums::ArtifactType artifact,
+  ImportArtifactMissingOk missingOk) const
 {
   assert(this->IsImported());
 
@@ -3081,7 +3147,7 @@ std::string cmTarget::ImportedGetFullPath(
     }
   }
 
-  if (result.empty()) {
+  if (result.empty() && missingOk != ImportArtifactMissingOk::Yes) {
     if (this->GetType() != cmStateEnums::INTERFACE_LIBRARY) {
       auto message = [&]() -> std::string {
         std::string unset;
@@ -3106,10 +3172,8 @@ std::string cmTarget::ImportedGetFullPath(
 
       switch (this->GetPolicyStatus(cmPolicies::CMP0111)) {
         case cmPolicies::WARN:
-          this->impl->Makefile->IssueMessage(
-            MessageType::AUTHOR_WARNING,
-            cmPolicies::GetPolicyWarning(cmPolicies::CMP0111) + "\n" +
-              message());
+          this->impl->Makefile->IssuePolicyWarning(cmPolicies::CMP0111, {},
+                                                   message());
           CM_FALLTHROUGH;
         case cmPolicies::OLD:
           break;
@@ -3137,40 +3201,37 @@ cmFileSet* cmTarget::GetFileSet(std::string const& name)
 }
 
 std::pair<cmFileSet*, bool> cmTarget::GetOrCreateFileSet(
-  std::string const& name, std::string const& type, cmFileSetVisibility vis)
+  std::string const& name, std::string const& type,
+  cm::FileSetMetadata::Visibility vis)
 {
   auto result = this->impl->FileSets.emplace(
-    name,
-    cmFileSet(*this->GetMakefile()->GetCMakeInstance(), name, type, vis));
+    name, cmFileSet(this->GetMakefile(), this, name, type, vis));
   if (result.second) {
     auto bt = this->impl->Makefile->GetBacktrace();
-    if (type == this->impl->HeadersFileSets.TypeName) {
-      this->impl->HeadersFileSets.AddFileSet(name, vis, std::move(bt));
-    } else if (type == this->impl->CxxModulesFileSets.TypeName) {
-      this->impl->CxxModulesFileSets.AddFileSet(name, vis, std::move(bt));
+    if (cm::contains(this->impl->FileSetTypes, type)) {
+      this->impl->FileSetTypes.at(type).AddFileSet(name, vis, std::move(bt));
     }
   }
   return std::make_pair(&result.first->second, result.second);
 }
 
-std::string cmTarget::GetFileSetsPropertyName(std::string const& type)
+std::string cmTarget::GetFileSetsPropertyName(std::string const& type) const
 {
-  if (type == "HEADERS") {
-    return "HEADER_SETS";
-  }
-  if (type == "CXX_MODULES") {
-    return "CXX_MODULE_SETS";
+  if (cm::contains(this->impl->FileSetTypes, type)) {
+    return std::string{
+      this->impl->FileSetTypes.at(type).SelfEntries.PropertyName
+    };
   }
   return "";
 }
 
-std::string cmTarget::GetInterfaceFileSetsPropertyName(std::string const& type)
+std::string cmTarget::GetInterfaceFileSetsPropertyName(
+  std::string const& type) const
 {
-  if (type == "HEADERS") {
-    return "INTERFACE_HEADER_SETS";
-  }
-  if (type == "CXX_MODULES") {
-    return "INTERFACE_CXX_MODULE_SETS";
+  if (cm::contains(this->impl->FileSetTypes, type)) {
+    return std::string{
+      this->impl->FileSetTypes.at(type).InterfaceEntries.PropertyName
+    };
   }
   return "";
 }
@@ -3186,7 +3247,12 @@ std::vector<std::string> cmTarget::GetAllFileSetNames() const
   return result;
 }
 
-std::vector<std::string> cmTarget::GetAllInterfaceFileSets() const
+namespace {
+std::vector<std::string> RetrieveFileSetNames(
+  std::unordered_map<cm::string_view, FileSetType> const& fileSetTypes,
+  std::function<
+    std::vector<BT<std::string>> const&(FileSetType const& fileSetType)>
+    GetFileSets)
 {
   std::vector<std::string> result;
   auto inserter = std::back_inserter(result);
@@ -3198,10 +3264,30 @@ std::vector<std::string> cmTarget::GetAllInterfaceFileSets() const
     }
   };
 
-  appendEntries(this->impl->HeadersFileSets.InterfaceEntries.Entries);
-  appendEntries(this->impl->CxxModulesFileSets.InterfaceEntries.Entries);
+  for (auto const& fileSetType : fileSetTypes) {
+    appendEntries(GetFileSets(fileSetType.second));
+  }
 
   return result;
+}
+}
+
+std::vector<std::string> cmTarget::GetAllPrivateFileSets() const
+{
+  return RetrieveFileSetNames(
+    this->impl->FileSetTypes,
+    [](FileSetType const& fileSetType) -> std::vector<BT<std::string>> const& {
+      return fileSetType.SelfEntries.Entries;
+    });
+}
+
+std::vector<std::string> cmTarget::GetAllInterfaceFileSets() const
+{
+  return RetrieveFileSetNames(
+    this->impl->FileSetTypes,
+    [](FileSetType const& fileSetType) -> std::vector<BT<std::string>> const& {
+      return fileSetType.InterfaceEntries.Entries;
+    });
 }
 
 bool cmTarget::HasFileSets() const
@@ -3239,8 +3325,73 @@ bool cmTargetInternals::CheckImportedLibName(std::string const& prop,
   return true;
 }
 
-bool cmTarget::GetMappedConfig(std::string const& desired_config, cmValue& loc,
+bool cmTarget::GetMappedConfig(std::string const& desiredConfig, cmValue& loc,
                                cmValue& imp, std::string& suffix) const
+{
+  switch (this->GetPolicyStatusCMP0200()) {
+    case cmPolicies::WARN:
+      if (this->GetMakefile()->PolicyOptionalWarningEnabled(
+            "CMAKE_POLICY_WARNING_CMP0200")) {
+        break;
+      }
+      CM_FALLTHROUGH;
+    case cmPolicies::OLD:
+      return this->GetMappedConfigOld(desiredConfig, loc, imp, suffix);
+    case cmPolicies::NEW:
+      return this->GetMappedConfigNew(desiredConfig, loc, imp, suffix);
+  }
+
+  cmValue newLoc;
+  cmValue newImp;
+  std::string newSuffix;
+
+  bool const newResult =
+    this->GetMappedConfigNew(desiredConfig, newLoc, newImp, newSuffix);
+
+  auto configFromSuffix = [](cm::string_view s) -> cm::string_view {
+    return s.empty() ? "(none)"_s : s.substr(1);
+  };
+
+  if (!this->GetMappedConfigOld(desiredConfig, loc, imp, suffix)) {
+    if (newResult) {
+      // NEW policy found a configuration, OLD did not.
+      cm::string_view newConfig = configFromSuffix(newSuffix);
+      this->GetMakefile()->IssuePolicyWarning(
+        cmPolicies::CMP0200, {},
+        cmStrCat("Configuration selection for imported target \""_s,
+                 this->GetName(),
+                 "\" failed, but would select configuration \""_s, newConfig,
+                 "\" under the NEW policy."_s));
+    }
+
+    return false;
+  }
+
+  cm::string_view oldConfig = configFromSuffix(suffix);
+  if (!newResult) {
+    // NEW policy did not find a configuration, OLD did.
+    this->GetMakefile()->IssuePolicyWarning(
+      cmPolicies::CMP0200, {},
+      cmStrCat("Configuration selection for imported target \""_s,
+               this->GetName(), "\" selected configuration \""_s, oldConfig,
+               "\", but would fail under the NEW policy."_s));
+  } else if (suffix != newSuffix) {
+    // OLD and NEW policies found different configurations.
+    cm::string_view newConfig = configFromSuffix(newSuffix);
+    this->GetMakefile()->IssuePolicyWarning(
+      cmPolicies::CMP0200, {},
+      cmStrCat("Configuration selection for imported target \""_s,
+               this->GetName(), "\" selected configuration \""_s, oldConfig,
+               "\", but would select configuration \""_s, newConfig,
+               "\" under the NEW policy."_s));
+  }
+
+  return true;
+}
+
+bool cmTarget::GetMappedConfigOld(std::string const& desired_config,
+                                  cmValue& loc, cmValue& imp,
+                                  std::string& suffix) const
 {
   std::string config_upper;
   if (!desired_config.empty()) {
@@ -3367,4 +3518,113 @@ bool cmTarget::GetMappedConfig(std::string const& desired_config, cmValue& loc,
   }
 
   return true;
+}
+
+cmValue cmTarget::GetLocation(std::string const& base,
+                              std::string const& suffix) const
+{
+  cmValue value = this->GetProperty(cmStrCat(base, suffix));
+  if (value || suffix.empty()) {
+    return value;
+  }
+  return this->GetProperty(base);
+}
+
+bool cmTarget::GetLocation(std::string const& config, cmValue& loc,
+                           cmValue& imp, std::string& suffix) const
+{
+  suffix = (config.empty() ? std::string{} : cmStrCat('_', config));
+
+  // There may be only IMPORTED_IMPLIB for a shared library or an executable
+  // with exports.
+  bool const allowImp = (this->GetType() == cmStateEnums::SHARED_LIBRARY ||
+                         this->IsExecutableWithExports()) ||
+    (this->IsAIX() && this->IsExecutableWithExports()) ||
+    (this->GetMakefile()->PlatformSupportsAppleTextStubs() &&
+     this->IsSharedLibraryWithExports());
+
+  if (allowImp) {
+    imp = this->GetLocation("IMPORTED_IMPLIB", suffix);
+  }
+
+  switch (this->GetType()) {
+    case cmStateEnums::INTERFACE_LIBRARY:
+      loc = this->GetLocation("IMPORTED_LIBNAME", suffix);
+      break;
+    case cmStateEnums::OBJECT_LIBRARY:
+      loc = this->GetLocation("IMPORTED_OBJECTS", suffix);
+      break;
+    default:
+      loc = this->GetLocation("IMPORTED_LOCATION", suffix);
+      break;
+  }
+
+  return loc || imp || (this->GetType() == cmStateEnums::INTERFACE_LIBRARY);
+}
+
+bool cmTarget::GetMappedConfigNew(std::string desiredConfig, cmValue& loc,
+                                  cmValue& imp, std::string& suffix) const
+{
+  desiredConfig = cmSystemTools::UpperCase(desiredConfig);
+
+  // Get configuration mapping, if present.
+  cmList mappedConfigs;
+  if (!desiredConfig.empty()) {
+    std::string mapProp = cmStrCat("MAP_IMPORTED_CONFIG_", desiredConfig);
+    if (cmValue mapValue = this->GetProperty(mapProp)) {
+      mappedConfigs.assign(cmSystemTools::UpperCase(*mapValue),
+                           cmList::EmptyElements::Yes);
+    }
+  }
+
+  // Get imported configurations, if specified.
+  cmValue const iconfigs = this->GetProperty("IMPORTED_CONFIGURATIONS");
+  if (!iconfigs.IsEmpty()) {
+    cmList const availableConfigs{ cmSystemTools::UpperCase(*iconfigs) };
+
+    if (!mappedConfigs.empty()) {
+      for (auto const& c : mappedConfigs) {
+        if (cm::contains(availableConfigs, c)) {
+          this->GetLocation(c, loc, imp, suffix);
+          return true;
+        }
+      }
+
+      // If a configuration mapping was specified, but no matching
+      // configuration was found, we don't want to try anything else.
+      return false;
+    }
+
+    // There is no mapping; try the requested configuration first.
+    if (cm::contains(availableConfigs, desiredConfig)) {
+      this->GetLocation(desiredConfig, loc, imp, suffix);
+      return true;
+    }
+
+    // If there is no mapping and the requested configuration is not one of
+    // the available configurations, just take the first available
+    // configuration.
+    this->GetLocation(availableConfigs[0], loc, imp, suffix);
+    return true;
+  }
+
+  if (!mappedConfigs.empty()) {
+    for (auto const& c : mappedConfigs) {
+      if (this->GetLocation(c, loc, imp, suffix)) {
+        return true;
+      }
+    }
+
+    // If a configuration mapping was specified, but no matching
+    // configuration was found, we don't want to try anything else.
+    return false;
+  }
+
+  // There is no mapping and no explicit list of configurations; the only
+  // configuration left to try is the requested configuration.
+  if (this->GetLocation(desiredConfig, loc, imp, suffix)) {
+    return true;
+  }
+
+  return false;
 }

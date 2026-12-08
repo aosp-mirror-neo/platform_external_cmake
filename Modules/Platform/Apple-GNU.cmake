@@ -31,6 +31,7 @@ macro(cmake_gnu_set_sysroot_flag lang)
       COMMAND ${CMAKE_${lang}_COMPILER} "-v" "--help"
       OUTPUT_VARIABLE _gcc_help
       ERROR_VARIABLE _gcc_help
+      RESULT_VARIABLE _gcc_result # may be non-zero
       )
     if("${_gcc_help}" MATCHES "isysroot")
       message(CHECK_PASS "yes")
@@ -51,6 +52,7 @@ macro(cmake_gnu_set_osx_deployment_target_flag lang)
       COMMAND ${CMAKE_${lang}_COMPILER} "-v" "--help"
       OUTPUT_VARIABLE _gcc_help
       ERROR_VARIABLE _gcc_help
+      RESULT_VARIABLE _gcc_result # may be non-zero
       )
     if("${_gcc_help}" MATCHES "macosx-version-min")
       message(CHECK_PASS "yes")

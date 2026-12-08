@@ -6,20 +6,23 @@
 #include <memory>
 #include <ostream>
 #include <set>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <cm/optional>
+#include <cmext/string_view>
 
 #include "cmCustomCommand.h"
 #include "cmCustomCommandGenerator.h"
 #include "cmGeneratedFileStream.h"
+#include "cmGeneratorFileSet.h"
+#include "cmGeneratorFileSets.h"
 #include "cmGeneratorOptions.h"
 #include "cmGeneratorTarget.h"
 #include "cmGlobalGhsMultiGenerator.h"
 #include "cmLinkLineComputer.h" // IWYU pragma: keep
 #include "cmList.h"
+#include "cmListFileCache.h"
 #include "cmLocalGenerator.h"
 #include "cmLocalGhsMultiGenerator.h"
 #include "cmMakefile.h"
@@ -504,23 +507,46 @@ void cmGhsMultiTargetGenerator::WriteSourceProperty(
   }
 }
 
+void cmGhsMultiTargetGenerator::WriteFileSetProperty(
+  std::ostream& fout, cmGeneratorFileSet const* fileSet,
+  std::string const& lang, cm::string_view propName, cm::string_view propFlag)
+{
+  if (!fileSet) {
+    return;
+  }
+
+  std::vector<BT<std::string>> entries;
+  if (propName == "COMPILE_OPTIONS"_s) {
+    entries = fileSet->BelongsTo(this->GeneratorTarget)
+      ? fileSet->GetCompileOptions(this->ConfigName, lang)
+      : fileSet->GetInterfaceCompileOptions(this->ConfigName, lang);
+  } else if (propName == "COMPILE_DEFINITIONS"_s) {
+    entries = fileSet->BelongsTo(this->GeneratorTarget)
+      ? fileSet->GetCompileDefinitions(this->ConfigName, lang)
+      : fileSet->GetInterfaceCompileDefinitions(this->ConfigName, lang);
+  } else if (propName == "INCLUDE_DIRECTORIES"_s) {
+    entries = fileSet->BelongsTo(this->GeneratorTarget)
+      ? fileSet->GetIncludeDirectories(this->ConfigName, lang)
+      : fileSet->GetInterfaceIncludeDirectories(this->ConfigName, lang);
+  }
+
+  for (auto const& entry : entries) {
+    fout << "    " << propFlag << entry.Value << '\n';
+  }
+}
+
 void cmGhsMultiTargetGenerator::WriteSources(std::ostream& fout_proj)
 {
   /* vector of all sources for this target */
   std::vector<cmSourceFile*> sources;
   this->GeneratorTarget->GetSourceFiles(sources, this->ConfigName);
 
-  /* vector of all groups defined for this target
-   * -- but the vector is not expanded with sub groups or in any useful order
-   */
-  std::vector<cmSourceGroup> sourceGroups = this->Makefile->GetSourceGroups();
-
   /* for each source file assign it to its group */
   std::map<std::string, std::vector<cmSourceFile*>> groupFiles;
   std::set<std::string> groupNames;
   for (cmSourceFile* sf : sources) {
-    cmSourceGroup* sourceGroup =
-      this->Makefile->FindSourceGroup(sf->ResolveFullPath(), sourceGroups);
+    cmSourceGroup const* sourceGroup =
+      this->LocalGenerator->FindSourceGroup(sf->ResolveFullPath());
     std::string gn = sourceGroup->GetFullName();
     groupFiles[gn].push_back(sf);
     groupNames.insert(std::move(gn));
@@ -648,9 +674,20 @@ void cmGhsMultiTargetGenerator::WriteSources(std::ostream& fout_proj)
 
         *fout << comment << fname << WriteObjectLangOverride(si) << '\n';
         if (compile) {
+          // lookup for the associated file set, if any.
+          auto const* fileSet =
+            this->GeneratorTarget->GetGeneratorFileSets()->GetFileSetForSource(
+              this->ConfigName, si);
+
+          this->WriteFileSetProperty(*fout, fileSet, si->GetLanguage(),
+                                     "INCLUDE_DIRECTORIES"_s, "");
           this->WriteSourceProperty(*fout, si, "INCLUDE_DIRECTORIES", "-I");
           this->WriteSourceProperty(*fout, si, "COMPILE_DEFINITIONS", "-D");
+          this->WriteFileSetProperty(*fout, fileSet, si->GetLanguage(),
+                                     "COMPILE_DEFINITIONS"_s, "");
           this->WriteSourceProperty(*fout, si, "COMPILE_OPTIONS", "");
+          this->WriteFileSetProperty(*fout, fileSet, si->GetLanguage(),
+                                     "COMPILE_OPTIONS"_s, "");
 
           /* to avoid clutter in the GUI only print out the objectName if it
            * has been renamed */
@@ -664,8 +701,9 @@ void cmGhsMultiTargetGenerator::WriteSources(std::ostream& fout_proj)
     } else {
       std::vector<cmSourceFile const*> customCommands;
       if (this->ComputeCustomCommandOrder(customCommands)) {
-        std::string message = "The custom commands for target [" +
-          this->GeneratorTarget->GetName() + "] had a cycle.\n";
+        std::string message =
+          cmStrCat("The custom commands for target [",
+                   this->GeneratorTarget->GetName(), "] had a cycle.\n");
         cmSystemTools::Error(message);
       } else {
         /* Custom targets do not have a dependency on SOURCES files.

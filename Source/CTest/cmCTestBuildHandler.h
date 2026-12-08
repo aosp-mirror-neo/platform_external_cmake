@@ -11,13 +11,14 @@
 #include <string>
 #include <vector>
 
+#include <cm/string_view>
+
 #include "cmsys/RegularExpression.hxx"
 
 #include "cmCTestGenericHandler.h"
 #include "cmDuration.h"
 #include "cmProcessOutput.h"
 
-class cmMakefile;
 class cmStringReplaceHelper;
 class cmXMLWriter;
 class cmCTest;
@@ -87,8 +88,8 @@ private:
   void GenerateXMLLogScraped(cmXMLWriter& xml);
   void GenerateInstrumentationXML(cmXMLWriter& xml);
   void GenerateXMLFooter(cmXMLWriter& xml, cmDuration elapsed_build_time);
-  bool IsLaunchedErrorFile(char const* fname);
-  bool IsLaunchedWarningFile(char const* fname);
+  bool IsLaunchedErrorFile(cm::string_view fname);
+  bool IsLaunchedWarningFile(cm::string_view fname);
 
   std::string StartBuild;
   std::string EndBuild;

@@ -7,9 +7,16 @@ GoogleTest
 
 .. versionadded:: 3.9
 
-This module defines functions to help use the Google Test infrastructure.  Two
-mechanisms for adding tests are provided. :command:`gtest_add_tests` has been
-around for some time, originally via ``find_package(GTest)``.
+This module provides commands to help use the Google Test infrastructure.
+
+Load this module in a CMake project with:
+
+.. code-block:: cmake
+
+  include(GoogleTest)
+
+Two mechanisms for adding tests are provided. :command:`gtest_add_tests` has
+been around for some time, originally via ``find_package(GTest)``.
 :command:`gtest_discover_tests` was introduced in CMake 3.10.
 
 The (older) :command:`gtest_add_tests` scans source files to identify tests.
@@ -138,8 +145,8 @@ same as the Google Test name (i.e. ``suite.testcase``); see also
   ``exe``
     The path to the test executable or the name of a CMake target.
   ``args``
-    A ;-list of extra arguments to be passed to executable.  The entire
-    list must be passed as a single argument.  Enclose it in quotes,
+    A semicolon-separated list of extra arguments to be passed to executable.
+    The entire list must be passed as a single argument.  Enclose it in quotes,
     or pass ``""`` for no arguments.
   ``files...``
     A list of source files to search for tests and test fixtures.
@@ -325,7 +332,7 @@ same as the Google Test name (i.e. ``suite.testcase``); see also
 
 # Save project's policies
 block(SCOPE_FOR POLICIES)
-cmake_policy(VERSION 3.30)
+cmake_policy(VERSION 4.2)
 
 #------------------------------------------------------------------------------
 function(gtest_add_tests)
@@ -374,12 +381,10 @@ function(gtest_add_tests)
           # the latter.
           set(__newArgs ${arg_new_EXTRA_ARGS})
           if(NOT "${arg_EXTRA_ARGS}" STREQUAL "${__newArgs}")
-            cmake_policy(GET_WARNING CMP0178 cmp0178_warning)
-            message(AUTHOR_WARNING
+            cmake_policy(ISSUE_WARNING CMP0178 PRE
               "The EXTRA_ARGS contain one or more empty values. Those empty "
               "values are being silently discarded to preserve backward "
-              "compatibility.\n"
-              "${cmp0178_warning}"
+              "compatibility."
             )
           endif()
         endblock()
@@ -581,33 +586,15 @@ function(gtest_discover_tests target)
     endif()
     set(arg_DISCOVERY_MODE ${CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE})
   endif()
-
-  get_property(
-    has_counter
-    TARGET ${target}
-    PROPERTY CTEST_DISCOVERED_TEST_COUNTER
-    SET
-  )
-  if(has_counter)
-    get_property(
-      counter
-      TARGET ${target}
-      PROPERTY CTEST_DISCOVERED_TEST_COUNTER
-    )
-    math(EXPR counter "${counter} + 1")
-  else()
-    set(counter 1)
+  if(arg_PROPERTIES)
+    list(LENGTH arg_PROPERTIES _len_PROPERTIES)
+    math(EXPR _odd_PROPERTIES "${_len_PROPERTIES} % 2")
+    if(_odd_PROPERTIES)
+      list(POP_BACK arg_PROPERTIES _back_PROPERTY)
+      message(AUTHOR_WARNING "PROPERTIES should be key-value pairs.  Ignoring unpaired key '${_back_PROPERTY}'.")
+    endif()
   endif()
-  set_property(
-    TARGET ${target}
-    PROPERTY CTEST_DISCOVERED_TEST_COUNTER
-    ${counter}
-  )
 
-  # Define rule to generate test list for aforementioned test executable
-  set(ctest_file_base "${CMAKE_CURRENT_BINARY_DIR}/${target}[${counter}]")
-  set(ctest_include_file "${ctest_file_base}_include.cmake")
-  set(ctest_tests_file "${ctest_file_base}_tests.cmake")
   get_property(test_launcher
     TARGET ${target}
     PROPERTY TEST_LAUNCHER
@@ -636,129 +623,149 @@ function(gtest_discover_tests target)
     PARENT_SCOPE # undocumented, do not use outside of CMake
   )
   if(NOT cmp0178 STREQUAL "NEW")
-    # Preserve old behavior where empty list items are silently discarded
+    # Preserve old behavior where empty list items are silently discarded.
+    # Before CMP0178 was added, we used the old cmake_parse_arguments() form
+    # rather than cmake_parse_arguments(PARSE_ARGV). The latter escapes
+    # embedded semicolons if a value is quoted and there are semicolons
+    # within the quoted value. We can't just unescape them to get the old
+    # value, we have to reparse the arguments with the old form.
+    cmake_parse_arguments(old_arg
+      "${options}" "${oneValueArgs}" "${multiValueArgs}"
+      ${ARGN}
+    )
+    set(new_arg_EXTRA_ARGS "${arg_EXTRA_ARGS}")
+    set(arg_EXTRA_ARGS "${old_arg_EXTRA_ARGS}")
+
     set(test_executor_orig "${test_executor}")
     set(test_executor ${test_executor})
-    set(arg_EXTRA_ARGS_orig "${arg_EXTRA_ARGS}")
-    set(arg_EXTRA_ARGS ${arg_EXTRA_ARGS})
     if(NOT cmp0178 STREQUAL "OLD")
       if(NOT "${test_executor}" STREQUAL "${test_executor_orig}")
-        cmake_policy(GET_WARNING CMP0178 cmp0178_warning)
-        message(AUTHOR_WARNING
+        cmake_policy(ISSUE_WARNING CMP0178 PRE
           "The '${target}' target's TEST_LAUNCHER or CROSSCOMPILING_EMULATOR "
           "test properties contain one or more empty values. Those empty "
           "values are being silently discarded to preserve backward "
-          "compatibility.\n"
-          "${cmp0178_warning}"
+          "compatibility."
         )
       endif()
-      if(NOT "${arg_EXTRA_ARGS}" STREQUAL "${arg_EXTRA_ARGS_orig}")
-        cmake_policy(GET_WARNING CMP0178 cmp0178_warning)
-        message(AUTHOR_WARNING
+      # Unescape semicolons from the PARSE_ARGV form's value before comparing
+      string(REPLACE [[\;]] ";" new_arg_EXTRA_ARGS "${new_arg_EXTRA_ARGS}")
+      if(NOT "${old_arg_EXTRA_ARGS}" STREQUAL "${new_arg_EXTRA_ARGS}")
+        cmake_policy(ISSUE_WARNING CMP0178 PRE
           "The EXTRA_ARGS value contains one or more empty values. "
           "Those empty values are being silently discarded to preserve "
-          "backward compatibility.\n"
-          "${cmp0178_warning}"
+          "backward compatibility."
         )
       endif()
     endif()
   endif()
 
+  string(SHA256 argn_hash "${ARGN}")
+  string(SUBSTRING "${argn_hash}" 0 8 argn_hash)
+  string(MAKE_C_IDENTIFIER "${target}_${argn_hash}" ctest_file_base)
+  string(PREPEND ctest_file_base "${CMAKE_CURRENT_BINARY_DIR}/")
+
+  get_property(is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+  if(is_multi_config)
+    string(APPEND ctest_file_base "_$<CONFIG>")
+  endif()
+
+  set(discovery_file "${ctest_file_base}_discovery.cmake")
+  set(ctest_include_file "${ctest_file_base}_include.cmake")
+  set(ctest_tests_file "${ctest_file_base}_tests.cmake")
+
+  list(JOIN test_executor "]==] [==[" test_executor)
+  list(JOIN arg_EXTRA_ARGS "]==] [==[" arg_EXTRA_ARGS)
+  list(JOIN arg_PROPERTIES "]==] [==[" arg_PROPERTIES)
+  list(JOIN arg_DISCOVERY_EXTRA_ARGS "]==] [==[" arg_DISCOVERY_EXTRA_ARGS)
+
+  # Resolve alias to support custom target properties.
+  get_target_property(_gt_real_target ${target} ALIASED_TARGET)
+  if(NOT _gt_real_target)
+    set(_gt_real_target ${target})
+  endif()
+
+  get_target_property(
+    _current_gt_post_build_discovery ${_gt_real_target} _GT_POST_BUILD_DISCOVERY
+  )
+  if("${discovery_file}" IN_LIST _current_gt_post_build_discovery)
+    message(AUTHOR_WARNING
+      "gtest_discover_tests() invoked multiple times with the same arguments "
+      "for the same target '${target}'. This invocation will be ignored."
+    )
+    return()
+  endif()
+
+  set_property(
+    TARGET ${_gt_real_target}
+    APPEND PROPERTY _GT_POST_BUILD_DISCOVERY "${discovery_file}"
+  )
+
+  string(CONCAT discovery_content
+    "include(\"${CMAKE_ROOT}/Modules/GoogleTestAddTests.cmake\")"           "\n"
+    "gtest_discover_tests_impl("                                            "\n"
+    "  TEST_TARGET"            " [==[${target}]==]"                         "\n"
+    "  TEST_EXECUTABLE"        " [==[$<TARGET_FILE:${target}>]==]"          "\n"
+    "  TEST_EXECUTOR"          " [==[${test_executor}]==]"                  "\n"
+    "  TEST_WORKING_DIR"       " [==[${arg_WORKING_DIRECTORY}]==]"          "\n"
+    "  TEST_EXTRA_ARGS"        " [==[${arg_EXTRA_ARGS}]==]"                 "\n"
+    "  TEST_PROPERTIES"        " [==[${arg_PROPERTIES}]==]"                 "\n"
+    "  TEST_PREFIX"            " [==[${arg_TEST_PREFIX}]==]"                "\n"
+    "  TEST_SUFFIX"            " [==[${arg_TEST_SUFFIX}]==]"                "\n"
+    "  TEST_FILTER"            " [==[${arg_TEST_FILTER}]==]"                "\n"
+    "  NO_PRETTY_TYPES"        " [==[${arg_NO_PRETTY_TYPES}]==]"            "\n"
+    "  NO_PRETTY_VALUES"       " [==[${arg_NO_PRETTY_VALUES}]==]"           "\n"
+    "  TEST_LIST"              " [==[${arg_TEST_LIST}]==]"                  "\n"
+    "  CTEST_FILE"             " [==[${ctest_tests_file}]==]"               "\n"
+    "  TEST_DISCOVERY_TIMEOUT" " [==[${arg_DISCOVERY_TIMEOUT}]==]"          "\n"
+    "  TEST_DISCOVERY_EXTRA_ARGS [==[${arg_DISCOVERY_EXTRA_ARGS}]==]"       "\n"
+    "  TEST_XML_OUTPUT_DIR"    " [==[${arg_XML_OUTPUT_DIR}]==]"             "\n"
+    "  TEST_JSON_OUTPUT_DIR"   " [==[${CMAKE_CURRENT_BINARY_DIR}]==]"       "\n"
+    ")"                                                                     "\n"
+  )
+  file(GENERATE OUTPUT "${discovery_file}" CONTENT "${discovery_content}")
+
+  set(ctest_include_content)
   if(arg_DISCOVERY_MODE STREQUAL "POST_BUILD")
+    # Make sure that TEST_LAUNCHER and CROSSCOMPILING_EMULATOR appear on the
+    # command line, so that CMake can add them as implicit dependencies in the
+    # case where they are executable targets.
     add_custom_command(
       TARGET ${target} POST_BUILD
       BYPRODUCTS "${ctest_tests_file}"
-      COMMAND "${CMAKE_COMMAND}"
-              -D "TEST_TARGET=${target}"
-              -D "TEST_EXECUTABLE=$<TARGET_FILE:${target}>"
-              -D "TEST_EXECUTOR=${test_executor}"
-              -D "TEST_WORKING_DIR=${arg_WORKING_DIRECTORY}"
-              -D "TEST_EXTRA_ARGS=${arg_EXTRA_ARGS}"
-              -D "TEST_PROPERTIES=${arg_PROPERTIES}"
-              -D "TEST_PREFIX=${arg_TEST_PREFIX}"
-              -D "TEST_SUFFIX=${arg_TEST_SUFFIX}"
-              -D "TEST_FILTER=${arg_TEST_FILTER}"
-              -D "NO_PRETTY_TYPES=${arg_NO_PRETTY_TYPES}"
-              -D "NO_PRETTY_VALUES=${arg_NO_PRETTY_VALUES}"
-              -D "TEST_LIST=${arg_TEST_LIST}"
-              -D "CTEST_FILE=${ctest_tests_file}"
-              -D "TEST_DISCOVERY_TIMEOUT=${arg_DISCOVERY_TIMEOUT}"
-              -D "TEST_DISCOVERY_EXTRA_ARGS=${arg_DISCOVERY_EXTRA_ARGS}"
-              -D "TEST_XML_OUTPUT_DIR=${arg_XML_OUTPUT_DIR}"
-              -P "${CMAKE_ROOT}/Modules/GoogleTestAddTests.cmake"
-      VERBATIM
-    )
-
-    file(WRITE "${ctest_include_file}"
-      "if(EXISTS \"${ctest_tests_file}\")\n"
-      "  include(\"${ctest_tests_file}\")\n"
-      "else()\n"
-      "  add_test(${target}_NOT_BUILT ${target}_NOT_BUILT)\n"
-      "endif()\n"
+      COMMAND "${CMAKE_COMMAND}" -P "${discovery_file}" -- "${test_executor}"
     )
   elseif(arg_DISCOVERY_MODE STREQUAL "PRE_TEST")
-
-    get_property(GENERATOR_IS_MULTI_CONFIG GLOBAL
-        PROPERTY GENERATOR_IS_MULTI_CONFIG
-    )
-
-    if(GENERATOR_IS_MULTI_CONFIG)
-      set(ctest_tests_file "${ctest_file_base}_tests-$<CONFIG>.cmake")
-    endif()
-
-    string(CONCAT ctest_include_content
-      "if(EXISTS \"$<TARGET_FILE:${target}>\")"                                    "\n"
-      "  if(NOT EXISTS \"${ctest_tests_file}\" OR"                                 "\n"
+    string(APPEND ctest_include_content
+      "if(EXISTS \"$<TARGET_FILE:${target}>\")"                             "\n"
+      "  if(NOT EXISTS \"${ctest_tests_file}\" OR"                          "\n"
       "     NOT \"${ctest_tests_file}\" IS_NEWER_THAN \"$<TARGET_FILE:${target}>\" OR\n"
       "     NOT \"${ctest_tests_file}\" IS_NEWER_THAN \"\${CMAKE_CURRENT_LIST_FILE}\")\n"
-      "    include(\"${CMAKE_ROOT}/Modules/GoogleTestAddTests.cmake\")"            "\n"
-      "    gtest_discover_tests_impl("                                             "\n"
-      "      TEST_EXECUTABLE"        " [==[$<TARGET_FILE:${target}>]==]"           "\n"
-      "      TEST_EXECUTOR"          " [==[${test_executor}]==]"                   "\n"
-      "      TEST_WORKING_DIR"       " [==[${arg_WORKING_DIRECTORY}]==]"           "\n"
-      "      TEST_EXTRA_ARGS"        " [==[${arg_EXTRA_ARGS}]==]"                  "\n"
-      "      TEST_PROPERTIES"        " [==[${arg_PROPERTIES}]==]"                  "\n"
-      "      TEST_PREFIX"            " [==[${arg_TEST_PREFIX}]==]"                 "\n"
-      "      TEST_SUFFIX"            " [==[${arg_TEST_SUFFIX}]==]"                 "\n"
-      "      TEST_FILTER"            " [==[${arg_TEST_FILTER}]==]"                 "\n"
-      "      NO_PRETTY_TYPES"        " [==[${arg_NO_PRETTY_TYPES}]==]"             "\n"
-      "      NO_PRETTY_VALUES"       " [==[${arg_NO_PRETTY_VALUES}]==]"            "\n"
-      "      TEST_LIST"              " [==[${arg_TEST_LIST}]==]"                   "\n"
-      "      CTEST_FILE"             " [==[${ctest_tests_file}]==]"                "\n"
-      "      TEST_DISCOVERY_TIMEOUT" " [==[${arg_DISCOVERY_TIMEOUT}]==]"           "\n"
-      "      TEST_DISCOVERY_EXTRA_ARGS [==[${arg_DISCOVERY_EXTRA_ARGS}]==]"        "\n"
-      "      TEST_XML_OUTPUT_DIR"    " [==[${arg_XML_OUTPUT_DIR}]==]"              "\n"
-      "    )"                                                                      "\n"
-      "  endif()"                                                                  "\n"
-      "  include(\"${ctest_tests_file}\")"                                         "\n"
-      "else()"                                                                     "\n"
-      "  add_test(${target}_NOT_BUILT ${target}_NOT_BUILT)"                        "\n"
-      "endif()"                                                                    "\n"
+      "    include(\"${discovery_file}\")"                                  "\n"
+      "  endif()"                                                           "\n"
+      "endif()"                                                             "\n"
     )
-
-    if(GENERATOR_IS_MULTI_CONFIG)
-      foreach(_config ${CMAKE_CONFIGURATION_TYPES})
-        file(GENERATE
-          OUTPUT "${ctest_file_base}_include-${_config}.cmake"
-          CONTENT "${ctest_include_content}"
-          CONDITION $<CONFIG:${_config}>
-        )
-      endforeach()
-      file(WRITE "${ctest_include_file}"
-        "include(\"${ctest_file_base}_include-\${CTEST_CONFIGURATION_TYPE}.cmake\")"
-      )
-    else()
-      file(GENERATE
-        OUTPUT "${ctest_file_base}_include.cmake"
-        CONTENT "${ctest_include_content}"
-      )
-      file(WRITE "${ctest_include_file}"
-        "include(\"${ctest_file_base}_include.cmake\")"
-      )
-    endif()
-
   else()
     message(FATAL_ERROR "Unknown DISCOVERY_MODE: ${arg_DISCOVERY_MODE}")
+  endif()
+
+  string(APPEND ctest_include_content
+    "if(EXISTS \"${ctest_tests_file}\")"                                    "\n"
+    "  include(\"${ctest_tests_file}\")"                                    "\n"
+    "else()"                                                                "\n"
+    "  add_test(${target}_NOT_BUILT ${target}_NOT_BUILT)"                   "\n"
+    "endif()"                                                               "\n"
+  )
+  file(GENERATE OUTPUT "${ctest_include_file}" CONTENT "${ctest_include_content}")
+
+  if(is_multi_config)
+    string(REPLACE [[_$<CONFIG>]] [[_${CTEST_CONFIGURATION_TYPE}]]
+      include_file_cfg "${ctest_include_file}")
+    string(REPLACE [[_$<CONFIG>]] "" ctest_include_file "${ctest_include_file}")
+    file(WRITE "${ctest_include_file}"
+      "if(EXISTS \"${include_file_cfg}\")"                                  "\n"
+      "  include(\"${include_file_cfg}\")"                                  "\n"
+      "endif()"                                                             "\n"
+    )
   endif()
 
   # Add discovered tests to directory TEST_INCLUDE_FILES

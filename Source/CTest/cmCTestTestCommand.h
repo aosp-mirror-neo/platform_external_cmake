@@ -7,23 +7,34 @@
 #include <memory>
 #include <string>
 #include <type_traits>
-#include <vector>
 
 #include <cm/optional>
 #include <cmext/string_view>
 
 #include "cmArgumentParser.h"
 #include "cmArgumentParserTypes.h"
+#include "cmCMakePresetsGraph.h"
 #include "cmCTestHandlerCommand.h"
 
 class cmExecutionStatus;
-class cmCTestGenericHandler;
 class cmCTestTestHandler;
+class cmMakefile;
 
 class cmCTestTestCommand : public cmCTestHandlerCommand
 {
 public:
   using cmCTestHandlerCommand::cmCTestHandlerCommand;
+
+  cmCTestTestCommand(cmCTestTestCommand const& other)
+    : cmCTestHandlerCommand(other)
+  {
+  }
+
+  cmCTestTestCommand& operator=(cmCTestTestCommand const& other)
+  {
+    cmCTestHandlerCommand::operator=(other);
+    return *this;
+  }
 
 protected:
   struct TestArguments : HandlerArguments
@@ -48,8 +59,14 @@ protected:
     std::string TestLoad;
     std::string ResourceSpecFile;
     std::string OutputJUnit;
+    std::string CoverageTool;
     bool StopOnFailure = false;
+    std::string Preset;
+    std::string PresetsFile;
   };
+
+  bool ExecuteHandlerCommand(TestArguments& args,
+                             cmExecutionStatus& status) const;
 
   template <typename Args>
   static auto MakeTestParser() -> cmArgumentParser<Args>
@@ -76,11 +93,33 @@ protected:
       .Bind("TEST_LOAD"_s, &TestArguments::TestLoad)
       .Bind("RESOURCE_SPEC_FILE"_s, &TestArguments::ResourceSpecFile)
       .Bind("STOP_ON_FAILURE"_s, &TestArguments::StopOnFailure)
-      .Bind("OUTPUT_JUNIT"_s, &TestArguments::OutputJUnit);
+      .Bind("COVERAGE_TOOL"_s, &TestArguments::CoverageTool)
+      .Bind("OUTPUT_JUNIT"_s, &TestArguments::OutputJUnit)
+      .Bind("PRESET"_s, &TestArguments::Preset)
+      .Bind("PRESETS_FILE"_s, &TestArguments::PresetsFile);
   }
 
 private:
   std::string GetName() const override { return "ctest_test"; }
+
+  struct ResolvedTestPreset
+  {
+    std::string SourceDirectory;
+    std::string PresetsFile;
+    std::string EffectivePreset;
+    std::unique_ptr<cmCMakePresetsGraph> PresetsGraph;
+    cmCMakePresetsGraph::TestPreset const* ExpandedPreset = nullptr;
+  };
+
+  cm::optional<ResolvedTestPreset> ResolveTestPreset(
+    cmMakefile& mf, std::string const& presetArg,
+    std::string const& presetsFileArg, cmExecutionStatus& status) const;
+
+  // Set by ExecuteHandlerCommand() (resolves the preset once, up
+  // front) and consumed by InitializeHandler() to avoid parsing the presets
+  // file (and emitting error messages, etc.) more than once.
+  mutable cm::optional<cm::optional<ResolvedTestPreset>>
+    CachedPresetResolution;
 
   virtual std::unique_ptr<cmCTestTestHandler> InitializeActualHandler(
     HandlerArguments& arguments, cmExecutionStatus& status) const;

@@ -10,7 +10,7 @@ default values depend on specified conditions or other options.  This helps
 maintain a clean configuration interface by only displaying options that are
 relevant to the current settings.
 
-Load this module in a CMake project with:
+Load this module in CMake with:
 
 .. code-block:: cmake
 
@@ -81,6 +81,9 @@ This module provides the following command:
   ``<else-value>``
     The value assigned to a local variable named ``<variable>``, when
     ``<condition>`` evaluates to boolean false.
+
+  In CMake project mode, boolean cache variables are created as explained
+  above.  In CMake script mode, boolean variables are set instead.
 
 Examples
 ^^^^^^^^
@@ -243,8 +246,7 @@ macro(CMAKE_DEPENDENT_OPTION option doc default depends force)
     set(${option} "${${option}_ISSET}")
   endif()
   if("x${_CDO_CMP0127}x" STREQUAL "xx" AND "x${depends}x" MATCHES "[^A-Za-z0-9_.; ]")
-    cmake_policy(GET_WARNING CMP0127 _CDO_CMP0127_WARNING)
-    message(AUTHOR_WARNING "${_CDO_CMP0127_WARNING}")
+    cmake_policy(ISSUE_WARNING CMP0127)
   endif()
   unset(_CDO_CMP0127)
 endmacro()

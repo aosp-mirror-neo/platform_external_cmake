@@ -10,9 +10,7 @@
 #include "cmExportBuildFileGenerator.h"
 #include "cmExportCMakeConfigGenerator.h"
 
-class cmFileSet;
-class cmGeneratorTarget;
-class cmTargetExport;
+class cmDiagnosticContext;
 
 /** \class cmExportBuildCMakeConfigGenerator
  * \brief Generate a file exporting targets from a build tree.
@@ -29,7 +27,7 @@ class cmExportBuildCMakeConfigGenerator
   , public cmExportBuildFileGenerator
 {
 public:
-  cmExportBuildCMakeConfigGenerator();
+  cmExportBuildCMakeConfigGenerator(cmDiagnosticContext context);
 
   /** Set whether to append generated code to the output file.  */
   void SetAppendMode(bool append) { this->AppendMode = append; }
@@ -40,9 +38,11 @@ protected:
   void GenerateImportTargetsConfig(std::ostream& os, std::string const& config,
                                    std::string const& suffix) override;
 
-  std::string GetFileSetDirectories(cmGeneratorTarget* gte, cmFileSet* fileSet,
+  std::string GetFileSetDirectories(cmGeneratorTarget* gte,
+                                    cmGeneratorFileSet const* fileSet,
                                     cmTargetExport const* te) override;
-  std::string GetFileSetFiles(cmGeneratorTarget* gte, cmFileSet* fileSet,
+  std::string GetFileSetFiles(cmGeneratorTarget* gte,
+                              cmGeneratorFileSet const* fileSet,
                               cmTargetExport const* te) override;
 
   void GenerateCxxModuleConfigInformation(std::string const&,

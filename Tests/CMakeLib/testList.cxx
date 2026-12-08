@@ -1,6 +1,7 @@
 /* Distributed under the OSI-approved BSD 3-Clause License.  See accompanying
    file LICENSE.rst or https://cmake.org/licensing for details.  */
 
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -787,6 +788,31 @@ bool testTransform()
     list.transform(cmList::TransformAction::TOLOWER, std::move(regexSelector));
     if (list.to_string() != "aa;BB;CC;dd;ee") {
       result = false;
+    }
+  }
+  {
+    // No cmMakefile through this overload, so APPLY must throw.
+    cmList list({ "AA", "BB" });
+
+    try {
+      list.transform(cmList::TransformAction::APPLY,
+                     std::vector<std::string>{ "someFunction" });
+#ifndef __clang_analyzer__ /* clang-analyzer cannot see throw skips this */
+      result = false;
+#endif
+    } catch (cmList::transform_error const&) {
+    }
+  }
+  {
+    // No cmMakefile through this overload, so APPLY must throw.
+    cmList list({ "AA", "BB" });
+
+    try {
+      list.transform(cmList::TransformAction::APPLY, "someFunction");
+#ifndef __clang_analyzer__ /* clang-analyzer cannot see throw skips this */
+      result = false;
+#endif
+    } catch (cmList::transform_error const&) {
     }
   }
 

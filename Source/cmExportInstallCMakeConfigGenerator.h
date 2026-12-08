@@ -10,10 +10,7 @@
 #include "cmExportCMakeConfigGenerator.h"
 #include "cmExportInstallFileGenerator.h"
 
-class cmFileSet;
-class cmGeneratorTarget;
 class cmInstallExportGenerator;
-class cmTargetExport;
 
 /** \class cmExportInstallCMakeConfigGenerator
  * \brief Generate files exporting targets from an install tree.
@@ -62,9 +59,11 @@ protected:
 
   virtual void CleanupTemporaryVariables(std::ostream&);
 
-  std::string GetFileSetDirectories(cmGeneratorTarget* gte, cmFileSet* fileSet,
+  std::string GetFileSetDirectories(cmGeneratorTarget* gte,
+                                    cmGeneratorFileSet const* fileSet,
                                     cmTargetExport const* te) override;
-  std::string GetFileSetFiles(cmGeneratorTarget* gte, cmFileSet* fileSet,
+  std::string GetFileSetFiles(cmGeneratorTarget* gte,
+                              cmGeneratorFileSet const* fileSet,
                               cmTargetExport const* te) override;
 
   std::string GetCxxModulesDirectory() const override;

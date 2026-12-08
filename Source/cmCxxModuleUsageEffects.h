@@ -5,18 +5,21 @@
 #include "cmConfigure.h" // IWYU pragma: keep
 
 #include <string>
+#include <vector>
+
+#include "cmListFileCache.h"
 
 class cmGeneratorTarget;
-class cmTarget;
 
 class cmCxxModuleUsageEffects
 {
 public:
-  cmCxxModuleUsageEffects(cmGeneratorTarget const* gt);
-
-  void ApplyToTarget(cmTarget* tgt);
+  cmCxxModuleUsageEffects(cmGeneratorTarget const* gt,
+                          std::string const& config);
   std::string const& GetHash() const;
+  std::vector<BT<std::string>> const& GetPreprocessorCompileOptions() const;
 
 private:
   std::string Hash;
+  std::vector<BT<std::string>> PreprocessorCompileOptions;
 };

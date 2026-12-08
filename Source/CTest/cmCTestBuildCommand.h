@@ -4,14 +4,9 @@
 
 #include "cmConfigure.h" // IWYU pragma: keep
 
-#include <memory>
 #include <string>
-#include <vector>
 
 #include "cmCTestHandlerCommand.h"
-
-class cmExecutionStatus;
-class cmCTestGenericHandler;
 
 class cmCTestBuildCommand : public cmCTestHandlerCommand
 {
@@ -28,6 +23,8 @@ protected:
     std::string Flags;
     std::string ProjectName;
     std::string ParallelLevel;
+    std::string Preset;
+    std::string PresetsFile;
   };
 
 private:

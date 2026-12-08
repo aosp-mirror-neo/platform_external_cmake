@@ -26,8 +26,9 @@
 #include "cmAlgorithms.h"
 #include "cmConfigureLog.h"
 #include "cmDependencyProvider.h"
+#include "cmDiagnostics.h"
 #include "cmExecutionStatus.h"
-#include "cmExperimental.h"
+#include "cmFindPackageStack.h"
 #include "cmList.h"
 #include "cmListFileCache.h"
 #include "cmMakefile.h"
@@ -42,7 +43,7 @@
 #include "cmStringAlgorithms.h"
 #include "cmSystemTools.h"
 #include "cmValue.h"
-#include "cmVersion.h"
+#include "cmVersionMacros.h"
 #include "cmWindowsRegistry.h"
 
 #if defined(__HAIKU__)
@@ -85,7 +86,7 @@ std::size_t collectPathsForDebug(std::string& buffer,
     return 0;
   }
   for (auto i = startIndex; i < paths.size(); i++) {
-    buffer += "  " + paths[i].Path + "\n";
+    buffer += cmStrCat("  ", paths[i].Path, '\n');
   }
   return paths.size();
 }
@@ -113,12 +114,10 @@ public:
 };
 #endif
 
-bool isDirentryToIgnore(char const* const fname)
+bool isDirentryToIgnore(std::string const& fname)
 {
-  assert(fname);
-  assert(fname[0] != 0);
-  return fname[0] == '.' &&
-    (fname[1] == 0 || (fname[1] == '.' && fname[2] == 0));
+  assert(!fname.empty());
+  return fname == "." || fname == "..";
 }
 
 class cmAppendPathSegmentGenerator
@@ -188,12 +187,12 @@ public:
     }
 
     while (this->CurrentIdx < this->DirectoryLister.GetNumberOfFiles()) {
-      char const* const fname =
-        this->DirectoryLister.GetFile(this->CurrentIdx++);
+      std::string const& fname =
+        this->DirectoryLister.GetFileName(this->CurrentIdx++);
       if (isDirentryToIgnore(fname)) {
         continue;
       }
-      if (cmsysString_strcasecmp(fname, this->DirName.data()) == 0) {
+      if (cmsysString_strcasecmp(fname.c_str(), this->DirName.data()) == 0) {
         auto candidate = cmStrCat(parent, fname, '/');
         if (cmSystemTools::FileIsDirectory(candidate)) {
           return candidate;
@@ -243,7 +242,7 @@ public:
       // TODO If so, just start with index 2 and drop the
       // `isDirentryToIgnore(i)` condition to check.
       for (auto i = 0ul; i < directoryLister.GetNumberOfFiles(); ++i) {
-        char const* const fname = directoryLister.GetFile(i);
+        std::string const& fname = directoryLister.GetFileName(i);
         // Skip entries to ignore or that aren't directories.
         if (isDirentryToIgnore(fname)) {
           continue;
@@ -261,8 +260,8 @@ public:
             // Skip entries that don't match.
             auto const equal =
               ((this->ExactMatch
-                  ? cmsysString_strcasecmp(fname, name.c_str())
-                  : cmsysString_strncasecmp(fname, name.c_str(),
+                  ? cmsysString_strcasecmp(fname.c_str(), name.c_str())
+                  : cmsysString_strncasecmp(fname.c_str(), name.c_str(),
                                             name.length())) == 0);
             if (equal) {
               if (directoryLister.FileIsDirectory(i)) {
@@ -630,6 +629,12 @@ bool cmFindPackageCommand::InitialPass(std::vector<std::string> const& args)
     return false;
   }
 
+  if (this->Makefile->GetStateSnapshot().GetUnwindState() ==
+      cmStateEnums::UNWINDING) {
+    this->SetError("called while already in an UNWIND state");
+    return false;
+  }
+
   // Lookup required version of CMake.
   if (cmValue const rv =
         this->Makefile->GetDefinition("CMAKE_MINIMUM_REQUIRED_VERSION")) {
@@ -839,6 +844,14 @@ bool cmFindPackageCommand::InitialPass(std::vector<std::string> const& args)
           cmStrCat("given invalid value for REGISTRY_VIEW: ", args[i]));
         return false;
       }
+    } else if (args[i] == "UNWIND_INCLUDE") {
+      if (this->Makefile->GetStateSnapshot().GetUnwindType() !=
+          cmStateEnums::CAN_UNWIND) {
+        this->SetError("called with UNWIND_INCLUDE in an invalid context");
+        return false;
+      }
+      this->ScopeUnwind = true;
+      doing = DoingNone;
     } else if (this->CheckCommonArgument(args[i])) {
       configArgs.push_back(i);
       doing = DoingNone;
@@ -866,7 +879,7 @@ bool cmFindPackageCommand::InitialPass(std::vector<std::string> const& args)
       this->AddPathSuffix(args[i]);
     } else if (doing == DoingConfigs) {
       if (args[i].find_first_of(":/\\") != std::string::npos ||
-          cmSystemTools::GetFilenameLastExtension(args[i]) != ".cmake") {
+          !cmHasSuffix(args[i], ".cmake"_s)) {
         this->SetError(cmStrCat(
           "given CONFIGS option followed by invalid file name \"", args[i],
           "\".  The names given must be file names without "
@@ -911,9 +924,7 @@ bool cmFindPackageCommand::InitialPass(std::vector<std::string> const& args)
   // Check and eliminate search modes not allowed by the args provided
   this->UseFindModules = configArgs.empty();
   this->UseConfigFiles = moduleArgs.empty();
-  if (this->UseConfigFiles &&
-      cmExperimental::HasSupportEnabled(
-        *this->Makefile, cmExperimental::Feature::ImportPackageInfo)) {
+  if (this->UseConfigFiles) {
     this->UseCpsFiles = this->Configs.empty();
   } else {
     this->UseCpsFiles = false;
@@ -971,8 +982,8 @@ bool cmFindPackageCommand::InitialPass(std::vector<std::string> const& args)
   // Ignore EXACT with no version.
   if (this->VersionComplete.empty() && this->VersionExact) {
     this->VersionExact = false;
-    this->Makefile->IssueMessage(
-      MessageType::AUTHOR_WARNING,
+    this->Makefile->IssueDiagnostic(
+      cmDiagnostics::CMD_AUTHOR,
       "Ignoring EXACT since no version is requested.");
   }
 
@@ -1053,8 +1064,18 @@ bool cmFindPackageCommand::InitialPass(std::vector<std::string> const& args)
       this->VersionMaxPatch, this->VersionMaxTweak);
   }
 
-  return this->FindPackage(this->BypassProvider ? std::vector<std::string>{}
-                                                : args);
+  bool result = this->FindPackage(
+    this->BypassProvider ? std::vector<std::string>{} : args);
+
+  std::string const foundVar = cmStrCat(this->Name, "_FOUND");
+  bool const isFound = this->Makefile->IsOn(foundVar) ||
+    this->Makefile->IsOn(cmSystemTools::UpperCase(foundVar));
+
+  if (this->ScopeUnwind && (!result || !isFound)) {
+    this->Makefile->GetStateSnapshot().SetUnwindState(cmStateEnums::UNWINDING);
+  }
+
+  return result;
 }
 
 bool cmFindPackageCommand::FindPackage(
@@ -1146,7 +1167,7 @@ bool cmFindPackageCommand::FindPackage(
     }
     std::vector<cmListFileArgument> listFileArgs(argsForProvider.size() + 1);
     listFileArgs[0] =
-      cmListFileArgument("FIND_PACKAGE", cmListFileArgument::Unquoted, 0);
+      cmListFileArgument("FIND_PACKAGE"_s, cmListFileArgument::Unquoted, 0);
     std::transform(argsForProvider.begin(), argsForProvider.end(),
                    listFileArgs.begin() + 1, [](std::string const& arg) {
                      return cmListFileArgument(arg,
@@ -1193,12 +1214,15 @@ bool cmFindPackageCommand::FindPackage(
     }
   }
 
+  // Record package information discovered while it is loaded.
+  this->PackageInfo = std::make_shared<cmPackageInformation>();
+
   // RAII objects to ensure we leave this function with consistent state.
   FlushDebugBufferOnExit flushDebugBufferOnExit(*this);
   PushPopRootPathStack pushPopRootPathStack(*this);
   SetRestoreFindDefinitions setRestoreFindDefinitions(*this);
-  cmMakefile::FindPackageStackRAII findPackageStackRAII(this->Makefile,
-                                                        this->Name);
+  cmMakefile::FindPackageStackRAII findPackageStackRAII(
+    this->Makefile, this->Name, this->PackageInfo);
 
   // See if we have been told to delegate to FetchContent or some other
   // redirected config package first. We have to check all names that
@@ -1246,6 +1270,8 @@ bool cmFindPackageCommand::FindPackage(
       this->Names.clear();
       this->Names.emplace_back(overrideName); // Force finding this one
       this->Variable = cmStrCat(this->Name, "_DIR");
+      this->PackageInfo->Directory = redirectsDir;
+      this->PackageInfo->Version = this->VersionFound;
       this->SetConfigDirCacheVariable(redirectsDir);
       break;
     }
@@ -1308,7 +1334,7 @@ bool cmFindPackageCommand::FindPackage(
         aw << "\n"
               "(Variable CMAKE_FIND_PACKAGE_WARN_NO_MODULE enabled this "
               "warning.)";
-        this->Makefile->IssueMessage(MessageType::AUTHOR_WARNING, aw.str());
+        this->Makefile->IssueDiagnostic(cmDiagnostics::CMD_AUTHOR, aw.str());
       }
 
       if (this->FindPackageUsingConfigMode()) {
@@ -1318,7 +1344,6 @@ bool cmFindPackageCommand::FindPackage(
   }
 
   this->AppendSuccessInformation();
-
   return loadedPackage;
 }
 
@@ -1349,7 +1374,7 @@ bool cmFindPackageCommand::FindPackageUsingConfigMode()
         this->Configs.emplace_back(std::move(config), pdt::Cps);
 
         config = cmStrCat(cmSystemTools::LowerCase(n), ".cps");
-        if (config != this->Configs.front().Name) {
+        if (config != this->Configs.back().Name) {
           this->Configs.emplace_back(std::move(config), pdt::Cps);
         }
       }
@@ -1541,9 +1566,7 @@ bool cmFindPackageCommand::FindModule(bool& found)
           this->Makefile->GetPolicyStatus(it->second);
         switch (status) {
           case cmPolicies::WARN: {
-            this->Makefile->IssueMessage(
-              MessageType::AUTHOR_WARNING,
-              cmStrCat(cmPolicies::GetPolicyWarning(it->second), '\n'));
+            this->Makefile->IssuePolicyWarning(it->second);
             CM_FALLTHROUGH;
           }
           case cmPolicies::OLD:
@@ -1559,7 +1582,7 @@ bool cmFindPackageCommand::FindModule(bool& found)
     found = true;
     std::string const var = cmStrCat(this->Name, "_FIND_MODULE");
     this->Makefile->AddDefinition(var, "1");
-    bool result = this->ReadListFile(mfile, DoPolicyScope);
+    bool result = this->ReadListFile(mfile, cm::PolicyScope::Local);
     this->Makefile->RemoveDefinition(var);
 
     std::string const foundVar = cmStrCat(this->Name, "_FOUND");
@@ -1677,7 +1700,7 @@ bool cmFindPackageCommand::HandlePackageMode(
       // The package has been found.
       found = true;
       result = this->ReadPackage();
-    } else if (this->ReadListFile(this->FileFound, DoPolicyScope)) {
+    } else if (this->ReadListFile(this->FileFound, cm::PolicyScope::Local)) {
       // The package has been found.
       found = true;
 
@@ -1704,6 +1727,12 @@ bool cmFindPackageCommand::HandlePackageMode(
     } else {
       // The configuration file is invalid.
       result = false;
+    }
+
+    if (this->UseConfigFiles && found) {
+      this->PackageInfo->Directory =
+        cmSystemTools::GetFilenamePath(this->FileFound);
+      this->PackageInfo->Version = this->VersionFound;
     }
   }
 
@@ -1762,7 +1791,8 @@ bool cmFindPackageCommand::HandlePackageMode(
 
         for (ConfigFileInfo const& info :
              cmMakeRange(this->ConsideredConfigs.cbegin(), duplicate_end)) {
-          e << "  " << info.filename << ", version: " << info.version << '\n';
+          e << "  " << info.filename << ", version: " << info.version
+            << "\n    " << info.message << '\n';
         }
       } else {
         std::string requestedVersionString;
@@ -1843,7 +1873,7 @@ bool cmFindPackageCommand::HandlePackageMode(
       }
 
       if (!aw.str().empty()) {
-        this->Makefile->IssueMessage(MessageType::AUTHOR_WARNING, aw.str());
+        this->Makefile->IssueDiagnostic(cmDiagnostics::CMD_AUTHOR, aw.str());
       }
     }
     // output result if in config mode but not in quiet mode
@@ -2025,8 +2055,11 @@ cmFindPackageCommand::AppendixMap cmFindPackageCommand::FindAppendices(
         continue;
       }
 
+      cmMakefile::CallRAII cs{ this->Makefile, extra, this->Status };
+
       std::unique_ptr<cmPackageInfoReader> reader =
-        cmPackageInfoReader::Read(extra, &baseReader);
+        cmPackageInfoReader::Read(this->Makefile, extra, &baseReader);
+
       if (reader && reader->GetName() == this->Name) {
         std::vector<std::string> components = reader->GetComponentNames();
         Appendix appendix{ std::move(reader), std::move(components) };
@@ -2039,20 +2072,35 @@ cmFindPackageCommand::AppendixMap cmFindPackageCommand::FindAppendices(
 }
 
 bool cmFindPackageCommand::ReadListFile(std::string const& f,
-                                        PolicyScopeRule const psr)
+                                        cm::PolicyScope ps)
 {
-  bool const noPolicyScope = !this->PolicyScope || psr == NoPolicyScope;
+  if (!this->PolicyScope) {
+    ps = cm::PolicyScope::None;
+  }
 
   using ITScope = cmMakefile::ImportedTargetScope;
   ITScope scope = this->GlobalScope ? ITScope::Global : ITScope::Local;
   cmMakefile::SetGlobalTargetImportScope globScope(this->Makefile, scope);
 
-  if (this->Makefile->ReadDependentFile(f, noPolicyScope)) {
-    return true;
+  auto oldUnwind = this->Makefile->GetStateSnapshot().GetUnwindType();
+
+  // This allows child snapshots to inherit the CAN_UNWIND state from us, we'll
+  // reset it immediately after the dependent file is done
+  this->Makefile->GetStateSnapshot().SetUnwindType(cmStateEnums::CAN_UNWIND);
+  bool const result =
+    this->Makefile->ReadDependentFile(f, ps, cm::DiagnosticScope::Local);
+
+  this->Makefile->GetStateSnapshot().SetUnwindType(oldUnwind);
+  this->Makefile->GetStateSnapshot().SetUnwindState(
+    cmStateEnums::NOT_UNWINDING);
+
+  if (!result) {
+    std::string const e =
+      cmStrCat("Error reading CMake code from \"", f, "\".");
+    this->SetError(e);
   }
-  std::string const e = cmStrCat("Error reading CMake code from \"", f, "\".");
-  this->SetError(e);
-  return false;
+
+  return result;
 }
 
 bool cmFindPackageCommand::ReadPackage()
@@ -2066,7 +2114,10 @@ bool cmFindPackageCommand::ReadPackage()
   bool const hasComponentsRequested =
     !this->RequiredComponents.empty() || !this->OptionalComponents.empty();
 
-  cmMakefile::CallRAII scope{ this->Makefile, this->FileFound, this->Status };
+  cmMakefile::CallRAII cs{ this->Makefile, this->FileFound, this->Status };
+  cmMakefile::PolicyPushPop ps{ this->Makefile };
+
+  this->Makefile->SetPolicy(cmPolicies::CMP0200, cmPolicies::NEW);
 
   // Loop over appendices.
   auto iter = this->CpsAppendices.begin();
@@ -2190,7 +2241,7 @@ bool cmFindPackageCommand::ImportPackageTargets(cmPackageState& packageState,
   }
 
   // Import base file.
-  if (!reader.ImportTargets(this->Makefile, this->Status)) {
+  if (!reader.ImportTargets(this->Makefile, this->Status, this->GlobalScope)) {
     return false;
   }
 
@@ -2204,8 +2255,10 @@ bool cmFindPackageCommand::ImportPackageTargets(cmPackageState& packageState,
 
     // Try to read supplemental data from each file found.
     for (std::string const& extra : glob.GetFiles()) {
+      cmMakefile::CallRAII cs{ this->Makefile, extra, this->Status };
+
       std::unique_ptr<cmPackageInfoReader> configReader =
-        cmPackageInfoReader::Read(extra, &reader);
+        cmPackageInfoReader::Read(this->Makefile, extra, &reader);
       if (configReader && configReader->GetName() == this->Name) {
         if (!configReader->ImportTargetConfigurations(this->Makefile,
                                                       this->Status)) {
@@ -2673,7 +2726,7 @@ void cmFindPackageCommand::LoadPackageRegistryDir(std::string const& dir,
 
   std::string fname;
   for (unsigned long i = 0; i < files.GetNumberOfFiles(); ++i) {
-    fname = cmStrCat(dir, '/', files.GetFile(i));
+    fname = cmStrCat(dir, '/', files.GetFileName(i));
 
     if (!cmSystemTools::FileIsDirectory(fname)) {
       // Hold this file hostage until it behaves.
@@ -2873,20 +2926,20 @@ bool cmFindPackageCommand::FindConfigFile(std::string const& dir,
       this->DebugBuffer = cmStrCat(this->DebugBuffer, "  ", file, '\n');
     }
     if (cmSystemTools::FileExists(file, true)) {
+      // Allow resolving symlinks when the config file is found through a link
+      if (this->UseRealPath) {
+        file = cmSystemTools::GetRealPath(file);
+      } else {
+        file = cmSystemTools::ToNormalizedPathOnDisk(file);
+      }
       if (this->CheckVersion(file)) {
-        // Allow resolving symlinks when the config file is found through a
-        // link
-        if (this->UseRealPath) {
-          file = cmSystemTools::GetRealPath(file);
-        } else {
-          file = cmSystemTools::ToNormalizedPathOnDisk(file);
-        }
         foundMode = cmFindPackageCommand::FoundMode(config.Type);
         return true;
       }
-      this->ConsideredPaths.emplace_back(file,
-                                         cmFindPackageCommand::FoundMode(type),
-                                         SearchResult::InsufficientVersion);
+      this->ConsideredPaths.emplace_back(
+        file, cmFindPackageCommand::FoundMode(type),
+        this->ConsideredConfigs.back().result,
+        this->ConsideredConfigs.back().message);
     } else {
       this->ConsideredPaths.emplace_back(
         file, cmFindPackageCommand::FoundMode(type), SearchResult::NoExist);
@@ -2900,14 +2953,19 @@ bool cmFindPackageCommand::CheckVersion(std::string const& config_file)
   bool result = false; // by default, assume the version is not ok.
   bool haveResult = false;
   std::string version = "unknown";
+  std::string message;
+  SearchResult reason = SearchResult::InsufficientVersion;
 
   // Get the file extension.
   std::string::size_type pos = config_file.rfind('.');
   std::string ext = cmSystemTools::LowerCase(config_file.substr(pos));
 
   if (ext == ".cps"_s) {
+    cmMakefile::CallRAII cs{ this->Makefile, config_file, this->Status };
+
     std::unique_ptr<cmPackageInfoReader> reader =
-      cmPackageInfoReader::Read(config_file);
+      cmPackageInfoReader::Read(this->Makefile, config_file);
+
     if (reader && reader->GetName() == this->Name) {
       // Read version information.
       cm::optional<std::string> cpsVersion = reader->GetVersion();
@@ -2954,6 +3012,14 @@ bool cmFindPackageCommand::CheckVersion(std::string const& config_file)
                     this->VersionMax, version);
                 }
               }
+
+              if (!result) {
+                message =
+                  cmStrCat("Version \""_s, version,
+                           "\" (compatibility version \""_s, *compatVersion,
+                           "\") is not compatible "
+                           "with the version requested."_s);
+              }
             } else {
               // If no, compat_version is assumed to be exactly the actual
               // version, so the result is whether the requested version is
@@ -2963,6 +3029,12 @@ bool cmFindPackageCommand::CheckVersion(std::string const& config_file)
                 cmSystemTools::VersionCompareEqual(this->Version, version);
             }
           }
+        }
+
+        if (!result && message.empty()) {
+          message =
+            cmStrCat("Version \""_s, version,
+                     "\" is not compatible with the version requested."_s);
         }
       }
 
@@ -2994,7 +3066,13 @@ bool cmFindPackageCommand::CheckVersion(std::string const& config_file)
                             allComponents.end(),
                             std::back_inserter(missingComponents));
         if (!missingComponents.empty()) {
+          bool const single = (missingComponents.size() == 1);
           result = false;
+          message =
+            cmStrCat((single ? "Required component was not found: "_s
+                             : "Required components were not found: "_s),
+                     cmJoin(missingComponents, ", "_s), '.');
+          reason = SearchResult::InsufficientComponents;
         }
 
         if (result && hasVersion) {
@@ -3030,6 +3108,14 @@ bool cmFindPackageCommand::CheckVersion(std::string const& config_file)
         this->CpsAppendices = std::move(appendices);
         this->RequiredComponents = std::move(requiredComponents);
       }
+    } else if (reader) {
+      message =
+        cmStrCat("The file describes the package \""_s, reader->GetName(),
+                 "\", which is not the requested package."_s);
+      reason = SearchResult::Ignored;
+    } else {
+      message = "The package description file could not be read.";
+      reason = SearchResult::Error;
     }
   } else {
     // Get the filename without the .cmake extension.
@@ -3049,15 +3135,26 @@ bool cmFindPackageCommand::CheckVersion(std::string const& config_file)
       haveResult = true;
     }
 
+    if (haveResult && !result) {
+      message =
+        "The version found is not compatible with the version requested.";
+    }
+
     // If no version was requested a versionless package is acceptable.
     if (!haveResult && this->Version.empty()) {
       result = true;
     }
   }
 
+  if (result) {
+    reason = SearchResult::Acceptable;
+  }
+
   ConfigFileInfo configFileInfo;
   configFileInfo.filename = config_file;
   configFileInfo.version = version;
+  configFileInfo.message = message;
+  configFileInfo.result = reason;
   this->ConsideredConfigs.push_back(std::move(configFileInfo));
 
   return result;
@@ -3112,7 +3209,7 @@ bool cmFindPackageCommand::CheckVersionFile(std::string const& version_file,
   // Load the version check file.
   // Pass NoPolicyScope because we do our own policy push/pop.
   bool suitable = false;
-  if (this->ReadListFile(version_file, NoPolicyScope)) {
+  if (this->ReadListFile(version_file, cm::PolicyScope::None)) {
     // Check the output variables.
     bool okay = this->Makefile->IsOn("PACKAGE_VERSION_EXACT");
     bool const unsuitable = this->Makefile->IsOn("PACKAGE_VERSION_UNSUITABLE");
@@ -3695,8 +3792,14 @@ void cmFindPackageDebugState::WriteEvent(cmConfigureLog& log,
     auto search_result =
       [](cmFindPackageCommand::SearchResult type) -> std::string {
       switch (type) {
+        case cmFindPackageCommand::SearchResult::Acceptable:
+          return "acceptable";
         case cmFindPackageCommand::SearchResult::InsufficientVersion:
           return "insufficient_version";
+        case cmFindPackageCommand::SearchResult::InsufficientComponents:
+          return "insufficient_components";
+        case cmFindPackageCommand::SearchResult::Error:
+          return "error";
         case cmFindPackageCommand::SearchResult::NoExist:
           return "no_exist";
         case cmFindPackageCommand::SearchResult::Ignored:

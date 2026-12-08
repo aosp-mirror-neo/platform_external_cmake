@@ -43,7 +43,7 @@ Result Variables
 This module defines the following variables:
 
 ``EnvModules_FOUND``
-  Boolean indicating whether a compatible Environment Modules framework is
+  Boolean indicating whether a compatible Environment Modules framework was
   found.
 
 Cache Variables
@@ -229,6 +229,7 @@ function(env_module)
   execute_process(
     COMMAND mktemp -t module.cmake.XXXXXXXXXXXX
     OUTPUT_VARIABLE tempfile_name
+    RESULT_VARIABLE _tempfile_result
   )
   string(STRIP "${tempfile_name}" tempfile_name)
 
