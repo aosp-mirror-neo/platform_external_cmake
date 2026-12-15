@@ -88,6 +88,9 @@ def get_toolchain_flags(host):
         ldflags.append('-pthread')
     if host == Host.LinuxArm64:
         cflags.append(LinuxArm64Musl.CFLAGS)
+        # TODO(b/597152502): Remove once the musl sysroot fixes linux/time.h
+        # (which includes missing bits/timespec.h and collides with musl time.h).
+        cflags.append('-D_UAPI_LINUX_TIME_H')
         ldflags.append(LinuxArm64Musl.LDFLAGS)
         ldflags.append('-static-libstdc++')
         ldflags.append('-Wl,-rpath,\$ORIGIN')
